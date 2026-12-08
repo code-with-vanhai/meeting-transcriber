@@ -1,0 +1,24 @@
+[package]
+name = "rust-lean-starter"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
+
+# Override for a measured SIMD-heavy dependency when throughput matters more than size:
+# [profile.release.package.<cpu-hot-crate>]
+# opt-level = 3
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "warn"
+undocumented_unsafe_blocks = "deny"
