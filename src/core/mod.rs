@@ -10,7 +10,7 @@ pub(crate) enum AppState {
 
 pub(crate) enum Event {
     Start,
-    Finish,
+    TimerElapsed,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -23,7 +23,7 @@ impl AppState {
     pub(crate) fn step(&mut self, event: Event) -> Vec<Effect> {
         let (next_state, effect) = match (&*self, event) {
             (Self::Idle, Event::Start) => (Self::Running, Effect::Started),
-            (Self::Running, Event::Finish) => (Self::Finished, Effect::Finished),
+            (Self::Running, Event::TimerElapsed) => (Self::Finished, Effect::Finished),
             _ => return Vec::new(),
         };
         *self = next_state;
@@ -40,16 +40,16 @@ mod tests {
         let mut state = AppState::default();
         assert_eq!(state.step(Event::Start), [Effect::Started]);
         assert!(state.step(Event::Start).is_empty());
-        assert_eq!(state.step(Event::Finish), [Effect::Finished]);
-        assert!(state.step(Event::Finish).is_empty());
+        assert_eq!(state.step(Event::TimerElapsed), [Effect::Finished]);
+        assert!(state.step(Event::TimerElapsed).is_empty());
         assert!(state.step(Event::Start).is_empty());
     }
 
     #[test]
-    fn finishing_before_a_start_does_not_consume_the_run() {
+    fn timer_only_finishes_an_active_run() {
         let mut state = AppState::default();
-        assert!(state.step(Event::Finish).is_empty());
+        assert!(state.step(Event::TimerElapsed).is_empty());
         assert_eq!(state.step(Event::Start), [Effect::Started]);
-        assert_eq!(state.step(Event::Finish), [Effect::Finished]);
+        assert_eq!(state.step(Event::TimerElapsed), [Effect::Finished]);
     }
 }

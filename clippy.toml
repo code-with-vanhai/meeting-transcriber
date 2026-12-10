@@ -1,0 +1,7 @@
+disallowed-methods = [
+    { path = "serde_json::from_reader", reason = "For bounded JSON input, read it in one buffer and use from_slice or from_str; from_reader does not buffer and can turn small reads into repeated I/O" },
+    # Tier 2 GUI examples: enable only if the project wants to forbid these calls by default.
+    # The lint is crate-wide, not scoped to the UI thread; allow narrowly in worker code if needed.
+    # { path = "std::thread::sleep", reason = "Use an event-loop timer instead of blocking the UI thread" },
+    # { path = "std::process::Command::output", reason = "Wait for subprocess output off the UI thread" },
+]

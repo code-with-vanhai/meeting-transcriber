@@ -22,3 +22,11 @@ unsafe_op_in_unsafe_fn = "deny"
 unwrap_used = "deny"
 expect_used = "warn"
 undocumented_unsafe_blocks = "deny"
+disallowed_methods = "deny"
+
+# Example for a downstream project: optimize only measured data-processing dependencies.
+# [profile.dev.package]
+# serde_json = { opt-level = 3 }
+# quick-xml = { opt-level = 3 }
+# zip = { opt-level = 3 }
+# flate2 = { opt-level = 3 }
