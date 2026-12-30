@@ -69,8 +69,19 @@ pub(crate) fn desktop_text(cues: &[Cue], bom: bool) -> String {
 }
 
 #[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) fn desktop_text_suffix<'a>(shown: &[Cue], finished: &'a [Cue]) -> Option<&'a [Cue]> {
+    let suffix = finished.get(shown.len()..)?;
+    shown
+        .iter()
+        .zip(finished)
+        .all(|(old, new)| old.start_ms == new.start_ms && old.text == new.text)
+        .then_some(suffix)
+}
+
+#[cfg(any(test, all(windows, feature = "desktop")))]
 pub(crate) fn desktop_srt(cues: &[Cue]) -> String {
     srt_with(cues, |output, text| {
+        let text = text.trim();
         let count = text.chars().count();
         let split = (count > 42)
             .then(|| {
@@ -113,6 +124,42 @@ mod tests {
         );
         assert_eq!(desktop_srt(&cues),
             "1\n00:00:03,123 --> 00:00:04,689\nXin chào các bạn. Đây là ví\ndụ chép lời bằng tiếng Việt.\n\n");
+    }
+
+    #[test]
+    fn finishing_with_a_different_cue_at_the_same_index_requires_replacing_visible_text() {
+        let cue = |start_ms, end_ms, text: &str| Cue {
+            start_ms,
+            end_ms,
+            text: text.into(),
+        };
+        let shown = [cue(0, 500, "retained"), cue(600, 800, "removed")];
+        let finished = [cue(0, 490, "retained"), cue(500, 580, "added")];
+        let update = |shown: &[Cue]| match desktop_text_suffix(shown, &finished) {
+            Some(suffix) => desktop_text(shown, false) + &desktop_text(suffix, false),
+            None => desktop_text(&finished, false),
+        };
+        let expected = "[00:00:00] retained\r\n[00:00:00] added\r\n";
+        assert_eq!(update(&shown), expected);
+        assert_eq!(update(&shown[..1]), expected);
+        assert!(desktop_text_suffix(&shown, &finished[..1]).is_none());
+    }
+
+    #[test]
+    fn desktop_subtitle_leading_whitespace_does_not_create_an_empty_line() {
+        let cues = [Cue {
+            start_ms: 0,
+            end_ms: 1000,
+            text: format!(
+                "{}{}",
+                " ".repeat(80),
+                "abcdefghijklmnopqrstuvwxyz".repeat(2)
+            ),
+        }];
+        assert_eq!(
+            desktop_srt(&cues),
+            "1\n00:00:00,000 --> 00:00:01,000\nabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\n\n"
+        );
     }
 
     #[test]

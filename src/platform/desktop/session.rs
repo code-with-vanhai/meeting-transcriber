@@ -51,15 +51,12 @@ impl Ui {
             self.fail("Không bắt đầu được tác vụ.", &error.to_string());
             return;
         }
-        self.source = Some(source);
         self.job = Some(Job {
             inbox,
             stop,
             duration: None,
+            source: Some(source),
         });
-        self.cues.clear();
-        self.unsaved = false;
-        set(self.edit, "");
         self.status("Đang tải mô hình…");
         self.bar(None);
         self.controls();
@@ -89,12 +86,10 @@ impl Ui {
             let event = match job.inbox.try_recv() {
                 Ok(event) => event,
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => Event::Finished(
-                    Vec::new(),
-                    Err(io::Error::other("Tác vụ kết thúc bất thường.")),
-                    false,
-                    usize::MAX,
-                ),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.finish(Err(io::Error::other("Tác vụ kết thúc bất thường.")), false);
+                    break;
+                }
             };
             let stopping = job.stop.load(Ordering::Relaxed);
             match event {
@@ -105,11 +100,22 @@ impl Ui {
                         self.bar(duration.map(|_| 0));
                     }
                 }
-                Event::Progress(elapsed, text) => {
+                Event::Progress(elapsed, cues) => {
                     let duration = job.duration.filter(|&total| elapsed <= total);
                     let overrun = duration.is_none() && job.duration.take().is_some();
-                    if !text.is_empty() {
-                        self.append(&text);
+                    if !cues.is_empty() {
+                        let first = job.source.take();
+                        let text = desktop_text(&cues, false);
+                        if let Some(source) = first {
+                            self.source = Some(source);
+                            self.cues = cues;
+                            set(self.edit, &text);
+                            self.scroll_end();
+                        } else {
+                            self.cues.extend(cues);
+                            self.append(&text);
+                        }
+                        self.unsaved = true;
                         self.controls();
                     }
                     if !stopping && self.error.is_none() {
@@ -139,49 +145,61 @@ impl Ui {
                         }
                     }
                 }
-                Event::Finished(cues, result, stopped, shown) => {
-                    self.job = None;
-                    self.kill_timer();
-                    self.bar(Some(if result.is_ok() && !stopped { 100 } else { 0 }));
-                    if let Some(extra) = cues.get(shown..) {
-                        if !extra.is_empty() {
-                            self.append(&desktop_text(extra, false));
-                        }
-                    } else {
-                        set(self.edit, &desktop_text(&cues, false));
-                        self.scroll_end();
-                    }
-                    self.unsaved = !cues.is_empty();
-                    self.cues = cues;
-                    set(
-                        self.start,
-                        if result.is_ok() {
-                            "Chép lại"
+                Event::Finished(cues, result, stopped) => {
+                    let first = job.source.take();
+                    // An empty failed/stopped attempt with no published cues
+                    // must not replace the previous transcript or its source.
+                    if first.is_none() || !cues.is_empty() || (result.is_ok() && !stopped) {
+                        if let Some(source) = first {
+                            self.source = Some(source);
+                            set(self.edit, &desktop_text(&cues, false));
+                            self.scroll_end();
+                        } else if let Some(extra) = desktop_text_suffix(&self.cues, &cues) {
+                            if !extra.is_empty() {
+                                self.append(&desktop_text(extra, false));
+                            }
                         } else {
-                            "Chép lời"
-                        },
-                    );
-                    match result {
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => self.fail(
-                            "Thiếu mô hình trong thư mục models cạnh ứng dụng.",
-                            &error.to_string(),
-                        ),
-                        Err(error) => self.fail(
-                            "Không chép hết tệp. Kiểm tra chi tiết hoặc chọn tệp khác.",
-                            &error.to_string(),
-                        ),
-                        Ok(()) if stopped => self.status("Đã dừng. Phần đã chép được giữ lại."),
-                        Ok(()) if self.cues.is_empty() => {
-                            self.status("Đã xử lý xong; không nhận ra lời nói.")
+                            set(self.edit, &desktop_text(&cues, false));
+                            self.scroll_end();
                         }
-                        Ok(()) => self.status("✓ Đã chép xong; chưa xuất tệp nào."),
+                        self.unsaved = !cues.is_empty();
+                        self.cues = cues;
                     }
-                    self.controls();
-                    if std::mem::take(&mut self.closing) {
-                        self.close();
-                    }
+                    self.finish(result, stopped);
+                    break;
                 }
             }
+        }
+    }
+
+    fn finish(&mut self, result: io::Result<()>, stopped: bool) {
+        self.job = None;
+        self.kill_timer();
+        self.bar(Some(if result.is_ok() && !stopped { 100 } else { 0 }));
+        set(
+            self.start,
+            if result.is_ok() {
+                "Chép lại"
+            } else {
+                "Chép lời"
+            },
+        );
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.fail(
+                "Thiếu mô hình trong thư mục models cạnh ứng dụng.",
+                &error.to_string(),
+            ),
+            Err(error) => self.fail(
+                "Không chép hết tệp. Kiểm tra chi tiết hoặc chọn tệp khác.",
+                &error.to_string(),
+            ),
+            Ok(()) if stopped => self.status("Đã dừng. Phần đã chép được giữ lại."),
+            Ok(()) if self.cues.is_empty() => self.status("Đã xử lý xong; không nhận ra lời nói."),
+            Ok(()) => self.status("✓ Đã chép xong; chưa xuất tệp nào."),
+        }
+        self.controls();
+        if std::mem::take(&mut self.closing) {
+            self.close();
         }
     }
 
@@ -257,20 +275,16 @@ impl Ui {
 
     pub(super) fn fail(&mut self, title: &str, error: &str) {
         self.error = Some((format!("× {title}"), error.into()));
-        self.expanded = true;
+        self.expanded = false;
         self.show_error();
     }
 
     pub(super) fn show_error(&mut self) {
         if let Some((title, detail)) = &self.error {
-            set(
-                self.status,
-                &if self.expanded {
-                    format!("{title}\r\n{detail}")
-                } else {
-                    title.clone()
-                },
-            );
+            set(self.status, title);
+            if self.expanded {
+                set(self.error_text, detail);
+            }
             set(
                 self.details,
                 if self.expanded {
@@ -296,11 +310,14 @@ impl Ui {
                 return false;
             }
         };
-        let result = if subtitles {
-            std::fs::write(&path, desktop_srt(&self.cues))
+        let text = if subtitles {
+            desktop_srt(&self.cues)
         } else {
-            std::fs::write(&path, desktop_text(&self.cues, true))
+            desktop_text(&self.cues, true)
         };
+        let result = super::super::export_file::replace(&path, |file| {
+            std::io::Write::write_all(file, text.as_bytes())
+        });
         match result {
             Ok(()) => {
                 self.unsaved = false;

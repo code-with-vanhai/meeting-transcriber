@@ -1,8 +1,11 @@
 mod dialogs;
+mod layout;
 mod session;
 mod worker;
 
 use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
     io,
     path::PathBuf,
     sync::{
@@ -30,10 +33,21 @@ use windows::{
 };
 
 use super::asr::Language;
-use crate::core::{clock, desktop_srt, desktop_text, Cue};
+use crate::core::{clock, desktop_srt, desktop_text, desktop_text_suffix, Cue};
 use worker::Event;
 
-const ACTION: u32 = WM_APP + 1;
+enum Pending {
+    Action(usize),
+    Drop(Option<PathBuf>),
+}
+
+thread_local! {
+    // The window procedure only enqueues. Modal Win32 pumps can dispatch messages
+    // while an action owns &mut Ui, so drain only from the outer loop.
+    static PENDING: RefCell<VecDeque<Pending>> = const { RefCell::new(VecDeque::new()) };
+    static MIN_TRACK: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+}
+const WAKE: u32 = WM_APP + 1;
 const OPEN: usize = 101;
 const START: usize = 102;
 const STOP: usize = 103;
@@ -47,6 +61,7 @@ struct Job {
     inbox: mpsc::Receiver<Event>,
     stop: Arc<AtomicBool>,
     duration: Option<u64>,
+    source: Option<PathBuf>,
 }
 
 struct Ui {
@@ -60,6 +75,7 @@ struct Ui {
     progress: HWND,
     status: HWND,
     details: HWND,
+    error_text: HWND,
     copy: HWND,
     txt: HWND,
     srt: HWND,
@@ -67,6 +83,8 @@ struct Ui {
     edit: HWND,
     end: HWND,
     font: HFONT,
+    font_height: i32,
+    text_scale: i32,
     input: Option<PathBuf>,
     source: Option<PathBuf>,
     job: Option<Job>,
@@ -142,33 +160,26 @@ fn start() -> windows::core::Result<()> {
                 0 => break,
                 _ => {}
             }
-            if msg.hwnd == window {
-                match msg.message {
-                    ACTION => {
-                        ui.action(msg.wParam.0);
-                        continue;
-                    }
-                    WM_TIMER => {
-                        ui.poll();
-                        continue;
-                    }
-                    WM_DROPFILES => {
-                        if let Some(path) = dialogs::dropped(HDROP(msg.wParam.0 as _)) {
-                            ui.choose(path);
-                        } else if ui.job.is_none() {
-                            ui.fail("Chọn một tệp WAV hoặc MP4.", "");
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            if msg.message == WM_KEYDOWN && ui.shortcut(msg.wParam.0) {
-                continue;
-            }
-            if !IsDialogMessageW(window, &msg).as_bool() {
+            if msg.hwnd == window && msg.message == WM_TIMER && msg.wParam.0 == 1 {
+                ui.poll();
+            } else if !(msg.message == WM_KEYDOWN && ui.shortcut(msg.wParam.0)
+                || IsDialogMessageW(window, &msg).as_bool())
+            {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            while IsWindow(Some(window)).as_bool() {
+                let Some(event) = PENDING.with(|queue| queue.borrow_mut().pop_front()) else {
+                    break;
+                };
+                match event {
+                    Pending::Action(id) => ui.action(id),
+                    Pending::Drop(Some(path)) => ui.choose(path),
+                    Pending::Drop(None) if ui.job.is_none() => {
+                        ui.fail("Chọn một tệp WAV hoặc MP4.", "");
+                    }
+                    Pending::Drop(None) => {}
+                }
             }
         }
     }
@@ -176,15 +187,32 @@ fn start() -> windows::core::Result<()> {
 }
 
 unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // SAFETY: Windows provides valid message-specific parameters. No application
-    // state is borrowed here, including during reentrant control or dialog calls.
+    let enqueue = |event| {
+        let wake = PENDING.with(|queue| {
+            let mut queue = queue.borrow_mut();
+            let wake = queue.is_empty();
+            queue.push_back(event);
+            wake
+        });
+        if wake {
+            // SAFETY: window is live in its procedure; the message carries no borrowed data.
+            let _ = unsafe { PostMessageW(Some(window), WAKE, WPARAM(0), LPARAM(0)) };
+        }
+    };
+    // SAFETY: Windows provides valid message-specific parameters. The queue is
+    // borrowed only for a push, never across a Win32 call or a Ui action.
     unsafe {
         match msg {
+            WAKE => {}
             WM_COMMAND if wp.0 >> 16 == 0 && (OPEN..=END).contains(&(wp.0 & 0xffff)) => {
-                let _ = PostMessageW(Some(window), ACTION, wp, LPARAM(0));
+                enqueue(Pending::Action(wp.0));
+            }
+            WM_DROPFILES => {
+                enqueue(Pending::Drop(dialogs::dropped(HDROP(wp.0 as _))));
             }
             WM_CLOSE | WM_SIZE | WM_SETTINGCHANGE | WM_DPICHANGED => {
                 if msg == WM_DPICHANGED {
+                    MIN_TRACK.set((0, 0));
                     let rect = &*(lp.0 as *const RECT);
                     let _ = SetWindowPos(
                         window,
@@ -196,15 +224,20 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
-                let _ = PostMessageW(Some(window), ACTION, WPARAM(msg as usize), LPARAM(0));
+                enqueue(Pending::Action(msg as usize));
             }
             WM_GETMINMAXINFO => {
                 let info = &mut *(lp.0 as *mut MINMAXINFO);
                 let dpi = GetDpiForWindow(window).max(96) as i32;
-                info.ptMinTrackSize.x = 420 * dpi / 96;
-                info.ptMinTrackSize.y = 560 * dpi / 96;
+                let (width, height) = MIN_TRACK.get();
+                info.ptMinTrackSize.x = width.max(420 * dpi / 96);
+                info.ptMinTrackSize.y = height.max(560 * dpi / 96);
             }
-            WM_DESTROY => PostQuitMessage(0),
+            WM_DESTROY => {
+                PENDING.with(|queue| queue.borrow_mut().clear());
+                MIN_TRACK.set((0, 0));
+                PostQuitMessage(0);
+            }
             _ => return DefWindowProcW(window, msg, wp, lp),
         }
     }
@@ -236,7 +269,7 @@ impl Ui {
             child(
                 w!("STATIC"),
                 title,
-                WINDOW_STYLE(style),
+                WINDOW_STYLE(style | windows::Win32::System::SystemServices::SS_NOPREFIX.0),
                 WINDOW_EX_STYLE(0),
                 0,
             )
@@ -268,6 +301,13 @@ impl Ui {
             )?,
             status: label(w!("Chọn tệp để bắt đầu."), 0)?,
             details: button(w!("Chi tiết"), DETAILS)?,
+            error_text: child(
+                w!("EDIT"),
+                w!(""),
+                WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
+                WS_EX_CLIENTEDGE,
+                111,
+            )?,
             copy: button(w!("Sao chép"), COPY)?,
             txt: button(w!("Xuất TXT…"), TXT)?,
             srt: button(w!("Xuất SRT…"), SRT)?,
@@ -283,6 +323,8 @@ impl Ui {
             )?,
             end: button(w!("Về cuối (End)"), END)?,
             font: HFONT::default(),
+            font_height: 0,
+            text_scale: 100,
             input: None,
             source: None,
             job: None,
@@ -306,106 +348,6 @@ impl Ui {
         Ok(ui)
     }
 
-    fn layout(&mut self, font_changed: bool) {
-        // SAFETY: window handles are owned and live; settings and client rectangles
-        // are writable locals. A new font is installed before the old font is freed.
-        unsafe {
-            let dpi = GetDpiForWindow(self.window).max(1);
-            let dip = |n: i32| n * dpi as i32 / 96;
-            let mut metrics = NONCLIENTMETRICSW {
-                cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
-                ..Default::default()
-            };
-            let _ = SystemParametersInfoForDpi(
-                SPI_GETNONCLIENTMETRICS.0,
-                metrics.cbSize,
-                Some((&mut metrics as *mut NONCLIENTMETRICSW).cast()),
-                0,
-                dpi,
-            );
-            if font_changed {
-                let font = CreateFontIndirectW(&metrics.lfMessageFont);
-                if !font.0.is_null() {
-                    for control in [
-                        self.label,
-                        self.open,
-                        self.language_label,
-                        self.language,
-                        self.start,
-                        self.stop,
-                        self.progress,
-                        self.status,
-                        self.details,
-                        self.copy,
-                        self.txt,
-                        self.srt,
-                        self.transcript_label,
-                        self.end,
-                        self.edit,
-                    ] {
-                        send(control, WM_SETFONT, font.0 as usize, 1);
-                    }
-                    if !self.font.0.is_null() {
-                        let _ = DeleteObject(self.font.into());
-                    }
-                    self.font = font;
-                }
-            }
-            let mut rect = RECT::default();
-            let _ = GetClientRect(self.window, &mut rect);
-            let (margin, gap) = (dip(16), dip(8));
-            let width = (rect.right - 2 * margin).max(1);
-            let row = dip(32).max(metrics.lfMessageFont.lfHeight.abs() + dip(12));
-            let mut y = margin;
-            let place = |control, x, y, w: i32, h: i32| {
-                let _ = MoveWindow(control, margin + x, y, w.max(1), h.max(1), true);
-            };
-            place(self.label, 0, y, width, row);
-            y += row;
-            place(self.open, 0, y, width, row);
-            y += row + gap;
-            let half = (width - gap) / 2;
-            place(self.language_label, 0, y, half, row);
-            place(self.language, half + gap, y, half, row * 4);
-            y += row + gap;
-            place(self.start, 0, y, half, row);
-            place(self.stop, half + gap, y, half, row);
-            y += row + gap;
-            place(self.progress, 0, y, width, dip(10));
-            y += dip(10) + gap;
-            let status_height = if self.expanded { row * 4 } else { row * 2 };
-            let has_error = self.error.is_some();
-            place(
-                self.status,
-                0,
-                y,
-                if has_error {
-                    width - dip(96) - gap
-                } else {
-                    width
-                },
-                status_height,
-            );
-            place(self.details, width - dip(96), y, dip(96), row);
-            y += status_height + gap;
-            let third = (width - 2 * gap) / 3;
-            place(self.copy, 0, y, third, row);
-            place(self.txt, third + gap, y, third, row);
-            place(
-                self.srt,
-                2 * (third + gap),
-                y,
-                width - 2 * (third + gap),
-                row,
-            );
-            y += row + gap;
-            place(self.transcript_label, 0, y, width, row);
-            y += row;
-            place(self.edit, 0, y, width, rect.bottom - y - row - gap - margin);
-            place(self.end, 0, rect.bottom - row - margin, width, row);
-        }
-    }
-
     fn controls(&self) {
         let running = self.job.is_some();
         // SAFETY: each handle is a live control owned by this UI thread.
@@ -414,16 +356,32 @@ impl Ui {
                 let _ = EnableWindow(control, !running);
             }
             let _ = EnableWindow(self.start, !running && self.input.is_some());
-            let _ = EnableWindow(
-                self.stop,
-                self.job
-                    .as_ref()
-                    .is_some_and(|job| !job.stop.load(Ordering::Relaxed)),
-            );
+            let can_stop = self
+                .job
+                .as_ref()
+                .is_some_and(|job| !job.stop.load(Ordering::Relaxed));
+            if !can_stop && GetFocus() == self.stop {
+                let _ = SetFocus(Some(self.edit));
+            }
+            let _ = EnableWindow(self.stop, can_stop);
             let _ = EnableWindow(self.copy, unsafe_text_len(self.edit) != 0);
             for control in [self.txt, self.srt] {
                 let _ = EnableWindow(control, !running && !self.cues.is_empty());
             }
+            let focus = GetFocus();
+            if (!self.expanded && focus == self.error_text)
+                || (self.error.is_none() && focus == self.details)
+            {
+                let _ = SetFocus(Some(if self.error.is_some() {
+                    self.details
+                } else {
+                    self.edit
+                }));
+            }
+            let _ = ShowWindow(
+                self.error_text,
+                if self.expanded { SW_SHOW } else { SW_HIDE },
+            );
             let _ = ShowWindow(
                 self.details,
                 if self.error.is_some() {
@@ -440,6 +398,9 @@ impl Ui {
         unsafe {
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            if GetKeyState(VK_MENU.0 as i32) < 0 {
+                return false;
+            }
             let id = match (ctrl, key as u16) {
                 (true, 0x4f) => OPEN,
                 (true, 0x53) => {
@@ -458,7 +419,7 @@ impl Ui {
                 }
                 (true, 0x0d) => START,
                 (false, 0x1b) if self.job.is_some() => STOP,
-                (false, 0x23) if GetFocus() == self.edit => END,
+                (false, 0x23) if !shift && GetFocus() == self.edit => END,
                 _ => return false,
             };
             self.action(id);

@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::core::{desktop_text, Cue, Transcript};
+use crate::core::{Cue, Transcript};
 
 use super::super::{
     asr::{self, Language},
@@ -17,8 +17,8 @@ use super::super::{
 
 pub(super) enum Event {
     Running(Option<u64>),
-    Progress(u64, String),
-    Finished(Vec<Cue>, io::Result<()>, bool, usize),
+    Progress(u64, Vec<Cue>),
+    Finished(Vec<Cue>, io::Result<()>, bool),
 }
 
 pub(super) fn run(input: &Path, lang: Language, stop: &AtomicBool, tx: &Sender<Event>) {
@@ -59,10 +59,7 @@ pub(super) fn run(input: &Path, lang: Language, stop: &AtomicBool, tx: &Sender<E
                 asr::apply(&mut transcript, events, |_, _| {});
                 if last.elapsed() >= Duration::from_millis(200) {
                     let finals = transcript.finals();
-                    let _ = tx.send(Event::Progress(
-                        ms(samples),
-                        desktop_text(&finals[shown..], false),
-                    ));
+                    let _ = tx.send(Event::Progress(ms(samples), finals[shown..].to_vec()));
                     shown = finals.len();
                     last = Instant::now();
                 }
@@ -81,6 +78,5 @@ pub(super) fn run(input: &Path, lang: Language, stop: &AtomicBool, tx: &Sender<E
         transcript.finish(ms(samples)),
         result,
         stopped(),
-        shown,
     ));
 }

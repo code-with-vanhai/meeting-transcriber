@@ -2,9 +2,10 @@
 
 mod export;
 #[cfg(all(windows, feature = "desktop"))]
-pub(crate) use export::{clock, desktop_srt, desktop_text};
+pub(crate) use export::{clock, desktop_srt, desktop_text, desktop_text_suffix};
 pub(crate) use export::{srt, txt};
 
+#[cfg_attr(all(windows, feature = "desktop"), derive(Clone))]
 pub(crate) struct Cue {
     pub start_ms: u64,
     pub end_ms: u64,
