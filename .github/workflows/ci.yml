@@ -26,5 +26,5 @@ jobs:
         shell: pwsh
         run: |
           $suffix = if ($IsWindows) { '.exe' } else { '' }
-          $binary = Get-Item "target/release/rust-lean-starter$suffix" -ErrorAction Stop
+          $binary = Get-Item "target/release/meeting-transcriber$suffix" -ErrorAction Stop
           Write-Output "$($binary.Name): $($binary.Length) bytes"

@@ -1,55 +1,41 @@
 #![forbid(unsafe_code)]
 
+mod export;
+pub(crate) use export::{srt, txt};
+
+pub(crate) struct Cue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
 #[derive(Default)]
-pub(crate) enum AppState {
-    #[default]
-    Idle,
-    Running,
-    Finished,
+pub(crate) struct Transcript {
+    final_cues: Vec<Cue>,
+    partial: Option<Cue>,
 }
 
-pub(crate) enum Event {
-    Start,
-    TimerElapsed,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Effect {
-    Started,
-    Finished,
-}
-
-impl AppState {
-    pub(crate) fn step(&mut self, event: Event) -> Vec<Effect> {
-        let (next_state, effect) = match (&*self, event) {
-            (Self::Idle, Event::Start) => (Self::Running, Effect::Started),
-            (Self::Running, Event::TimerElapsed) => (Self::Finished, Effect::Finished),
-            _ => return Vec::new(),
-        };
-        *self = next_state;
-        vec![effect]
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{AppState, Effect, Event};
-
-    #[test]
-    fn a_run_emits_start_and_finish_once() {
-        let mut state = AppState::default();
-        assert_eq!(state.step(Event::Start), [Effect::Started]);
-        assert!(state.step(Event::Start).is_empty());
-        assert_eq!(state.step(Event::TimerElapsed), [Effect::Finished]);
-        assert!(state.step(Event::TimerElapsed).is_empty());
-        assert!(state.step(Event::Start).is_empty());
+impl Transcript {
+    pub fn revise(&mut self, cue: Option<Cue>) {
+        self.partial = cue;
     }
 
-    #[test]
-    fn timer_only_finishes_an_active_run() {
-        let mut state = AppState::default();
-        assert!(state.step(Event::TimerElapsed).is_empty());
-        assert_eq!(state.step(Event::Start), [Effect::Started]);
-        assert_eq!(state.step(Event::TimerElapsed), [Effect::Finished]);
+    pub fn commit(&mut self, mut cue: Cue) {
+        self.partial = None;
+        if let Some(previous) = self.final_cues.last() {
+            cue.start_ms = cue.start_ms.max(previous.end_ms);
+        }
+        if cue.end_ms > cue.start_ms && !cue.text.is_empty() {
+            self.final_cues.push(cue);
+        }
+    }
+
+    pub fn finish(self, duration_ms: u64) -> Vec<Cue> {
+        let mut cues = self.final_cues;
+        cues.retain_mut(|cue| {
+            cue.end_ms = cue.end_ms.min(duration_ms);
+            cue.start_ms < cue.end_ms
+        });
+        cues
     }
 }
