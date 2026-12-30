@@ -15,6 +15,7 @@ dependencies = [
  "hound",
  "tinyasr",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

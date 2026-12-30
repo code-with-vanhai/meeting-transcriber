@@ -1,6 +1,6 @@
 # Meeting Transcriber
 
-Local file transcription to timestamped UTF-8 TXT and SubRip. The CLI uses one language per run (Vietnamese by default, `--lang en` for English). It does not capture live audio, contact Teams, detect language, or label speakers.
+Local transcription to timestamped UTF-8 TXT and SubRip. The CLI uses one language per run (Vietnamese by default, `--lang en` for English). The Windows developer probe can capture an explicitly selected process tree. It does not contact Teams, detect language, capture the microphone, or label speakers.
 
 ## Provision TinyASR models once
 
@@ -26,6 +26,14 @@ cargo build --locked --release
 
 The output directory must be new. It contains `transcript.txt` and `transcript.srt`; both are empty when there is no recognized speech. Stderr reports model loading and inference separately, excluding file decode and export from inference time. The Windows executable (`.exe`) uses Media Foundation for integer PCM WAV and the first audio track of MP4/AAC. It rejects timestamp gaps greater than 60 seconds. Other platforms accept integer PCM WAV only. Input PCM is mixed to mono and resampled to 16 kHz in bounded audio buffers.
 
+## Windows process-loopback probe
+
+```powershell
+.\meeting-transcriber.exe probe 1234 60 new-output-dir --models .\models --lang en
+```
+
+Requires Windows build 20348 or later. Supply the root PID of the process tree that renders the test audio; the probe does not discover Teams or fall back to system loopback. It stops on Ctrl+C, the duration limit, root exit, or capture failure. After capture starts, it exports recognized finals even on source loss or capture error and exits nonzero for those failures. Silence alone is not source loss. Diagnostics contain timings/counts, not recognized text. See [the Windows test runbook](docs/windows-probe.md).
+
 ## Checks
 
 ```sh
@@ -35,6 +43,6 @@ cargo test
 cargo build --release
 ```
 
-The file decoder supplies normalized chunks to the ASR adapter. The std-only transcript core keeps provisional text out of final exports. A future live host can feed the same PCM contract without moving device or model I/O into transcript state.
+The file decoder and process loopback supply normalized PCM to the ASR adapter. The std-only transcript core keeps provisional text out of final exports. SRT uses the word time boundaries reported by the model, clamped to observed audio and to avoid overlaps; it does not extend a cue to the start of the next one.
 
 Licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

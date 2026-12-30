@@ -13,7 +13,7 @@ pub(super) fn stream(input: &Path, mut consume: impl FnMut(&[f32])) -> io::Resul
 
 // Integrate each source frame over its overlap with a target frame. Integer clock
 // units keep the conversion continuous across decoder buffers and avoid drift.
-struct Pcm<'a> {
+pub(super) struct Pcm<'a> {
     rate: u32,
     remaining: u32,
     sum: f32,
@@ -22,7 +22,7 @@ struct Pcm<'a> {
 }
 
 impl<'a> Pcm<'a> {
-    fn new(rate: u32, consume: &'a mut dyn FnMut(&[f32])) -> io::Result<Self> {
+    pub(super) fn new(rate: u32, consume: &'a mut dyn FnMut(&[f32])) -> io::Result<Self> {
         if !(8000..=192_000).contains(&rate) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -38,7 +38,7 @@ impl<'a> Pcm<'a> {
         })
     }
 
-    fn frame(&mut self, mono: f32) {
+    pub(super) fn frame(&mut self, mono: f32) {
         let mut ticks = tinyasr::SAMPLE_RATE;
         while ticks != 0 {
             let take = ticks.min(self.remaining);
@@ -56,7 +56,7 @@ impl<'a> Pcm<'a> {
         }
     }
 
-    fn flush(&mut self) {
+    pub(super) fn flush(&mut self) {
         if !self.output.is_empty() {
             (self.consume)(&self.output);
             self.output.clear();

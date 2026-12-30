@@ -1,12 +1,18 @@
 mod asr;
 mod audio;
+#[cfg(windows)]
+mod loopback;
+#[cfg(windows)]
+mod probe;
+#[cfg(any(windows, test))]
+mod telemetry;
 
 use std::{env, fs, io, path::PathBuf};
 
 use crate::core::{srt, txt};
 use asr::Language;
 
-const USAGE: &str = "Usage: meeting-transcriber INPUT OUTPUT_DIR --models MODEL_DIR [--lang vi|en]\nOUTPUT_DIR must not exist. Windows: WAV or MP4/AAC; other platforms: PCM WAV.\n";
+const USAGE: &str = "Usage: meeting-transcriber INPUT OUTPUT_DIR --models MODEL_DIR [--lang vi|en]\n       meeting-transcriber probe PID SECONDS OUTPUT_DIR --models MODEL_DIR [--lang vi|en]\nOUTPUT_DIR must not exist. Windows: WAV or MP4/AAC and process loopback probe; other platforms: PCM WAV.\n";
 
 pub(crate) fn run() -> io::Result<()> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
@@ -16,6 +22,17 @@ pub(crate) fn run() -> io::Result<()> {
         print!("{USAGE}");
         return Ok(());
     }
+    let live = if input == "probe" {
+        let mut positive = || {
+            args.next()
+                .and_then(|arg| arg.to_str()?.parse::<std::num::NonZeroU32>().ok())
+                .map(std::num::NonZeroU32::get)
+                .ok_or_else(invalid)
+        };
+        Some((positive()?, positive()?))
+    } else {
+        None
+    };
     let output = PathBuf::from(args.next().ok_or_else(invalid)?);
     let mut lang = None;
     let mut models = None;
@@ -37,16 +54,44 @@ pub(crate) fn run() -> io::Result<()> {
         }
     }
     let models = models.ok_or_else(invalid)?;
+    let lang = lang.unwrap_or_default();
+    if output.symlink_metadata().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "output directory must not exist",
+        ));
+    }
+    if let Some((pid, seconds)) = live {
+        #[cfg(windows)]
+        {
+            let _ctrl = loopback::Ctrl::install()?;
+            let (cues, outcome) = probe::run(pid, seconds, &models, lang)?;
+            export(&output, &cues)?;
+            return outcome;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (pid, seconds);
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "probe requires Windows",
+            ));
+        }
+    }
     if !fs::metadata(&input)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "input must be a regular file",
         ));
     }
-    let cues = asr::transcribe(input.as_ref(), &models, lang.unwrap_or_default())?;
-    fs::create_dir(&output)?;
-    fs::write(output.join("transcript.txt"), txt(&cues))?;
-    fs::write(output.join("transcript.srt"), srt(&cues))?;
+    let cues = asr::transcribe(input.as_ref(), &models, lang)?;
+    export(&output, &cues)
+}
+
+fn export(output: &std::path::Path, cues: &[crate::core::Cue]) -> io::Result<()> {
+    fs::create_dir(output)?;
+    fs::write(output.join("transcript.txt"), txt(cues))?;
+    fs::write(output.join("transcript.srt"), srt(cues))?;
     if cues.is_empty() {
         eprintln!("No speech recognized; transcripts are empty.");
     }

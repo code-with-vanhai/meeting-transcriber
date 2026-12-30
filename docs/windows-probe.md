@@ -1,0 +1,47 @@
+# Windows x64 developer probe — test runbook
+
+Cross-built in WSL for `x86_64-pc-windows-gnu`. This is not a Windows runtime result or release candidate. Use Windows 11 build 22000+ (the process activation API requires at least build 20348), with Media Foundation installed. Do not run the executable through WSL interop. Use a consented personal Teams test call and only synthetic speech. Do not share transcript files or PID listings outside the test group.
+
+## Prepare and test file import
+
+Unzip locally. Open PowerShell in the extracted folder. Verify each `SHA256SUMS` entry before running; provision models separately per `README.md` and verify their uncompressed checksums. Models and accounts are not in the ZIP. `REVISION.txt` identifies the two local commits and pinned model/runtime revisions.
+
+```powershell
+Get-Content .\SHA256SUMS | ForEach-Object {
+    $expected, $file = $_ -split '  ', 2
+    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) { throw "Hash mismatch: $file" }
+}
+.\meeting-transcriber.exe .\fixtures\vi.wav out-wav --models .\models --lang vi
+.\meeting-transcriber.exe .\fixtures\en-aac.mp4 out-mp4 --models .\models --lang en
+.\meeting-transcriber.exe .\fixtures\video-only.mp4 out-no-audio --models .\models --lang en
+```
+
+The first two must exit 0 and export nonempty TXT/SRT. Compare recognized language and timestamps with the played fixtures; verify no SRT cue extends through silence to the next cue. The last must fail nonzero and create no output directory. Use a fresh output directory per run. Try an absent nonzero PID (confirm it is absent with `Get-Process`) and verify nonzero exit, no output directory, and no fallback capture.
+
+## Short live probe
+
+1. Open Teams Desktop, enter a personal test call and identify the rendering tree. In Task Manager → Details, or with the commands below, record the Teams image/PID and parent PID. Pick the topmost **Teams instance** owning the relevant renderer descendants (often `ms-teams.exe` with WebView2 descendants), not Explorer, a launcher shared by other apps, or an unrelated `msedgewebview2` instance. If the root remains alive but its renderer is replaced, verify whether its new process remains in the tree; this probe cannot infer call or renderer health from silence.
+2. Before Teams, prove isolation with two independent PowerShell processes: run the following playback command separately in each, substituting `en.wav` for the target and `vi.wav` for the decoy. Note each `$PID`. Start the probe in a third console targeting only the English PID. On first pass play the decoy alone (pause target playback at the prompt); next play both. The output must remain empty for the decoy-only run and must not contain decoy speech on the concurrent run. In the Teams run, play English only from the remote side and Vietnamese locally in an unrelated process; use distinct known phrases, repeat with local-only playback. Do not route decoy audio into the call. Keep mic off; no speaker or mic labels are supported by the probe.
+
+```powershell
+Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -match '^(ms-teams|teams|msedgewebview2)\.exe$'
+} | Select-Object Name, ProcessId, ParentProcessId
+# In a separate PowerShell console (target or decoy):
+$PID; Read-Host 'Wait for status=capturing, then press Enter'
+$sample = [System.Media.SoundPlayer]::new((Resolve-Path .\fixtures\en.wav).Path)
+$sample.PlayLooping(); Read-Host 'Press Enter to stop playback'; $sample.Stop()
+# In the probe console (enter the PID actually chosen):
+$target = [uint32](Read-Host 'Target PID')
+.\meeting-transcriber.exe probe $target 60 out-short --models .\models --lang en
+```
+
+3. Test duration expiry, Ctrl+C after hearing speech, and exit of the isolated target process while playing, as separate runs. Expect `status=stopped` with `reason=duration` or `reason=ctrl_c` (exit 0), or `status=source_lost` (nonzero) with accepted finals preserved. Start against a live but silent root to distinguish idle from lost source. A discontinuity/overflow is a distinct `status=capture_error` (nonzero); only the contiguous prefix is exported. For Teams, close the root process only in the isolated test session; leaving the call without exiting the root is not guaranteed to signal loss. There is no automatic restart.
+
+## Measure latency and backlog
+
+Use separated speech bursts (leave ≥3 s quiet after each), at least 20 per language where practicable. Save only timing diagnostics if reporting results. `first_partial_n` / `first_partial_p95_ms` measure model-estimated first word onset to first nonempty partial; `natural_final_n` / `natural_final_p95_ms` measure model-estimated last word end to a spontaneous commit. Timing includes capture, queue and inference; boundaries use the captured audio clock (WASAPI QPC) and TinyASR word estimates, not a human stopwatch or remote send time. Report count and nearest-rank p95 together for both metrics; `None` means no usable sample. Report forced final count separately (stop/source loss flush, excluded from p95), missing-clock chunks and negative-delay samples. If independent timing matters, compare recognized boundaries against known speech on/off markers in the original fixture; do not treat these estimates as exact acoustic boundaries.
+
+`backlog_window_max_ms` every ~5 s is the largest age of packet end at ASR consumption completion (not time since last user speech); `backlog_max_ms` is the maximum for the run. Capture and inference use separate threads and a queue bounded to 128 packets. Overflow and WASAPI discontinuity terminate capture rather than silently cutting the timeline. Record whether window maxima stabilize or trend upward, and any overflow/loss detail. Do not report zero latency from an empty run.
+
+After all short runs pass, use a fresh output directory and `probe $target 1800 out-30m --models .\models --lang en` in the same personal test setup. Alternate known speech and silence; play unrelated audio at the beginning, midpoint and end. Record Windows build, Teams version, device type, chosen process tree, first-partial and natural-final count/p95, forced final count, backlog series/max, expected decoy exclusion, exit reason/code, and transcript timing anomalies. Do not call it a pass if no target speech was recognized, decoy speech leaks, backlog grows throughout, or capture abnormally terminates.

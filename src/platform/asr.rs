@@ -32,9 +32,8 @@ impl Language {
     }
 }
 
-pub(super) fn transcribe(input: &Path, model_dir: &Path, lang: Language) -> io::Result<Vec<Cue>> {
-    let start = Instant::now();
-    let models = Models::load_file(
+pub(super) fn models(model_dir: &Path, lang: Language) -> io::Result<Models> {
+    Models::load_file(
         model_dir.join(lang.model()),
         model_dir.join("silero_vad.onnx"),
     )
@@ -44,9 +43,17 @@ pub(super) fn transcribe(input: &Path, model_dir: &Path, lang: Language) -> io::
             lang.model(),
             model_dir.display()
         ))
-    })?;
-    let mut engine =
-        Session::new(&models, lang.code(), Options::default()).map_err(io::Error::other)?;
+    })
+}
+
+pub(super) fn session(models: &Models, lang: Language) -> io::Result<Session<'_>> {
+    Session::new(models, lang.code(), Options::default()).map_err(io::Error::other)
+}
+
+pub(super) fn transcribe(input: &Path, model_dir: &Path, lang: Language) -> io::Result<Vec<Cue>> {
+    let start = Instant::now();
+    let models = models(model_dir, lang)?;
+    let mut engine = session(&models, lang)?;
     let load = start.elapsed();
     let mut transcript = Transcript::default();
     let mut inference = Duration::ZERO;
@@ -72,14 +79,29 @@ pub(super) fn transcribe(input: &Path, model_dir: &Path, lang: Language) -> io::
 }
 
 fn update(transcript: &mut Transcript, events: Vec<Event>) {
+    apply(transcript, events, |_, _| {});
+}
+
+pub(super) fn apply(
+    transcript: &mut Transcript,
+    events: Vec<Event>,
+    mut observe: impl FnMut(bool, &Cue),
+) {
     for event in events {
         match event {
             Event::Commit(words) => {
                 if let Some(cue) = cue(words.iter()) {
+                    observe(true, &cue);
                     transcript.commit(cue);
                 }
             }
-            Event::Partial { open, tail } => transcript.revise(cue(open.iter().chain(&tail))),
+            Event::Partial { open, tail } => {
+                let cue = cue(open.iter().chain(&tail));
+                if let Some(cue) = &cue {
+                    observe(false, cue);
+                }
+                transcript.revise(cue);
+            }
             // Replace is only emitted when a paragraph model is loaded; this adapter does not load one.
             Event::Replace(_) | Event::Eou { .. } => {}
         }

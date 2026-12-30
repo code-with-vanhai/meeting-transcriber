@@ -53,6 +53,10 @@ mod tests {
             end_ms,
             text: text.into(),
         };
+        assert_eq!(
+            srt(&[cue(100, 400, "One"), cue(2000, 2450, "Two")]),
+            "1\n00:00:00,100 --> 00:00:00,400\nOne\n\n2\n00:00:02,000 --> 00:00:02,450\nTwo\n\n"
+        );
         let mut session = Transcript::default();
         session.revise(Some(cue(0, 700, "draft")));
         session.commit(cue(0, 1000, "Xin chào!"));
