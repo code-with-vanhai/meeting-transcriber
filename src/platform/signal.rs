@@ -5,6 +5,7 @@ pub(super) struct Window {
     frames: u32,
     energy: f64,
     peak: f32,
+    start_qpc: Option<u64>,
 }
 
 impl Window {
@@ -24,6 +25,7 @@ pub(super) struct Signal {
     quiet_frames: u64,
     windows: u64,
     quiet_windows: u64,
+    packet: Option<(u64, u64)>,
 }
 
 impl Signal {
@@ -35,7 +37,12 @@ impl Signal {
             quiet_frames: 0,
             windows: 0,
             quiet_windows: 0,
+            packet: None,
         }
+    }
+
+    pub(super) fn begin_packet(&mut self, qpc: Option<u64>) {
+        self.packet = qpc.map(|qpc| (qpc, self.frames + u64::from(self.window.frames)));
     }
 
     pub(super) fn frame(&mut self, sample: f32) {
@@ -54,6 +61,11 @@ impl Signal {
     }
 
     fn advance(&mut self, frames: u32) {
+        if self.window.frames == 0 {
+            self.window.start_qpc = self.packet.map(|(qpc, first_frame)| {
+                qpc + (self.frames - first_frame) * 10_000_000 / u64::from(self.rate)
+            });
+        }
         self.window.frames += frames;
         if self.window.frames == self.rate {
             self.report_window();
@@ -71,7 +83,8 @@ impl Signal {
             self.quiet_frames += frames;
         }
         eprintln!(
-            "signal_start_ms={start_ms} signal_frames={frames} rms_fs={rms:.6} peak_fs={peak:.6} quiet={quiet}"
+            "signal_start_ms={start_ms} signal_qpc_100ns={:?} signal_frames={frames} rms_fs={rms:.6} peak_fs={peak:.6} quiet={quiet}",
+            self.window.start_qpc
         );
         self.window = Window::default();
     }
@@ -90,6 +103,21 @@ impl Signal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_starts_follow_packet_clock_across_boundaries_and_missing_timestamps() {
+        let mut signal = Signal::new(4);
+        signal.begin_packet(None);
+        signal.silence(2);
+        signal.begin_packet(Some(20_000_000));
+        signal.silence(1);
+        assert_eq!(signal.window.start_qpc, None);
+        signal.silence(2);
+        assert_eq!(signal.window.start_qpc, Some(25_000_000));
+        signal.begin_packet(None);
+        signal.silence(4);
+        assert_eq!(signal.window.start_qpc, None);
+    }
 
     #[test]
     fn independent_signed_tone_and_silence_have_distinct_levels() {

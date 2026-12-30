@@ -33,9 +33,11 @@ pub(super) fn run(
     let mut telemetry = Telemetry::default();
     let mut frames = 0;
     let mut samples = 0u64;
-    let mut signal = std::env::var_os("MEETING_TRANSCRIBER_PROBE_DIAGNOSTICS")
-        .is_some_and(|value| value == "1")
-        .then(|| Signal::new(RATE));
+    let endpoint = std::env::var_os("MEETING_TRANSCRIBER_PROBE_ENDPOINT_ID");
+    let diagnostics = endpoint.is_some()
+        || std::env::var_os("MEETING_TRANSCRIBER_PROBE_DIAGNOSTICS")
+            .is_some_and(|value| value == "1");
+    let mut signal = diagnostics.then(|| Signal::new(RATE));
     // Bind the consumer's timestamp to each packet without resetting resampler phase.
     let stamp = std::cell::Cell::new(None);
     let error = std::cell::RefCell::new(None);
@@ -55,16 +57,19 @@ pub(super) fn run(
     let outcome = thread::scope(|scope| {
         let _stop_monitor = signal.as_ref().map(|_| {
             let (stop, stopped) = mpsc::channel();
-            scope.spawn(move || render_sessions::monitor(pid, stopped));
+            let clock = &clock;
+            scope.spawn(move || render_sessions::monitor(pid, stopped, clock, endpoint.as_deref()));
             stop
         });
         let (send, receive) = mpsc::sync_channel::<Packet>(QUEUE_PACKETS);
         let (recycle, free) = mpsc::sync_channel(QUEUE_PACKETS);
+        let diagnostic_clock = diagnostics.then_some(&clock);
         let capture = scope.spawn(move || {
             loopback::capture(
                 pid,
                 Duration::from_secs(u64::from(seconds)),
                 trace,
+                diagnostic_clock,
                 || free.try_recv().unwrap_or_default(),
                 |packet| {
                     send.try_send(packet).map_err(|error| match error {
@@ -84,6 +89,9 @@ pub(super) fn run(
                 (origin, first + frame_ticks(u64::from(packet.frames)))
             }));
             frames += u64::from(packet.frames);
+            if let Some(signal) = &mut signal {
+                signal.begin_packet(packet.time);
+            }
             if packet.data.is_empty() {
                 if let Some(signal) = &mut signal {
                     signal.silence(packet.frames);

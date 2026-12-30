@@ -249,6 +249,7 @@ pub(super) fn capture(
     pid: u32,
     duration: Duration,
     trace: Trace,
+    diagnostic_clock: Option<&Clock>,
     mut take_buffer: impl FnMut() -> Vec<u8>,
     mut consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<io::Result<&'static str>> {
@@ -319,6 +320,12 @@ pub(super) fn capture(
     // SAFETY: Client and its event and capture service are initialized and alive.
     unsafe { client.Start() }.map_err(io::Error::other)?;
     let begin = Instant::now();
+    if let Some(clock) = diagnostic_clock {
+        match clock.now() {
+            Ok(qpc) => eprintln!("capture_start_qpc_100ns={qpc}"),
+            Err(error) => eprintln!("capture_clock_error={error}"),
+        }
+    }
     eprintln!("status=capturing pid={pid} scope=process_tree microphone=off");
     let mut packets = 0u64;
     let outcome = (|| loop {

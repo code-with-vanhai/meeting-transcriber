@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::mpsc::Receiver, time::Duration};
+use std::{collections::HashMap, ffi::OsStr, io, sync::mpsc::Receiver, time::Duration};
 
 use windows::{
     core::{Interface, Result},
@@ -9,20 +9,19 @@ use windows::{
     },
 };
 
-use super::loopback::{visit_processes, Apartment};
+use super::loopback::{visit_processes, Apartment, Clock};
 
-pub(super) fn monitor(root: u32, stop: Receiver<()>) {
-    let result = (|| -> Result<()> {
-        let _apartment = Apartment::enter()?;
+pub(super) fn monitor(root: u32, stop: Receiver<()>, clock: &Clock, selected: Option<&OsStr>) {
+    let result = (|| -> io::Result<()> {
+        let _apartment = Apartment::enter().map_err(io::Error::other)?;
         // SAFETY: COM is initialized on this worker; the CLSID implements IMMDeviceEnumerator.
         let devices: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }?;
-        let start = std::time::Instant::now();
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+                .map_err(io::Error::other)?;
         loop {
-            let ms = start.elapsed().as_millis();
-            match snapshot(&devices, root, ms) {
-                Ok(()) => {}
-                Err(error) => eprintln!("render_snapshot_ms={ms} error={:?}", error.code()),
+            let qpc = clock.now()?;
+            if let Err(error) = snapshot(&devices, root, qpc, selected) {
+                eprintln!("render_snapshot_qpc_100ns={qpc} error={:?}", error.code());
             }
             if stop.recv_timeout(Duration::from_millis(250))
                 != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
@@ -32,11 +31,16 @@ pub(super) fn monitor(root: u32, stop: Receiver<()>) {
         }
     })();
     if let Err(error) = result {
-        eprintln!("render_monitor_error={:?}", error.code());
+        eprintln!("render_monitor_error={error}");
     }
 }
 
-fn snapshot(devices: &IMMDeviceEnumerator, root: u32, ms: u128) -> Result<()> {
+fn snapshot(
+    devices: &IMMDeviceEnumerator,
+    root: u32,
+    qpc: u64,
+    selected: Option<&OsStr>,
+) -> Result<()> {
     let mut parents = HashMap::new();
     visit_processes(|entry| {
         parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
@@ -47,31 +51,44 @@ fn snapshot(devices: &IMMDeviceEnumerator, root: u32, ms: u128) -> Result<()> {
     // SAFETY: The endpoint collection is live on this COM thread.
     let count = unsafe { endpoints.GetCount() }?;
     let (mut active, mut errors) = (0, 0);
+    let mut selection_seen = false;
     for index in 0..count {
         // SAFETY: The index is within the live collection's reported count.
         let result = unsafe { endpoints.Item(index) }.and_then(|endpoint| {
-            scan_endpoint(&endpoint, &parents, root, ms, &mut active, &mut errors)
+            let name = endpoint_id(&endpoint)?;
+            if selected == Some(OsStr::new(&name)) {
+                selection_seen = true;
+                if !report_endpoint_peak(&endpoint, &name, qpc) {
+                    errors += 1;
+                }
+            }
+            scan_endpoint(
+                &endpoint,
+                &name,
+                &parents,
+                root,
+                qpc,
+                &mut active,
+                &mut errors,
+            )
         });
         if let Err(error) = result {
             errors += 1;
             eprintln!(
-                "render_snapshot_ms={ms} endpoint_index={index} error={:?}",
+                "render_snapshot_qpc_100ns={qpc} endpoint_index={index} error={:?}",
                 error.code()
             );
         }
     }
-    eprintln!("render_snapshot_ms={ms} endpoints={count} active_sessions={active} errors={errors}");
+    if let Some(id) = selected.filter(|_| !selection_seen) {
+        errors += 1;
+        eprintln!("render_snapshot_qpc_100ns={qpc} selected_endpoint={id:?} endpoint_meter_error=not_found_in_active_scan");
+    }
+    eprintln!("render_snapshot_qpc_100ns={qpc} endpoints={count} active_sessions={active} errors={errors}");
     Ok(())
 }
 
-fn scan_endpoint(
-    endpoint: &IMMDevice,
-    parents: &HashMap<u32, u32>,
-    root: u32,
-    ms: u128,
-    active: &mut u32,
-    errors: &mut u32,
-) -> Result<()> {
+fn endpoint_id(endpoint: &IMMDevice) -> Result<String> {
     // SAFETY: A live endpoint returns a task-allocated, NUL-terminated identifier on success.
     let id = unsafe { endpoint.GetId() }?;
     // SAFETY: Copy the string before freeing the allocation with its matching COM allocator.
@@ -80,6 +97,37 @@ fn scan_endpoint(
         CoTaskMemFree(Some(id.0.cast()));
         name
     }?;
+    Ok(name)
+}
+
+fn report_endpoint_peak(endpoint: &IMMDevice, name: &str, qpc: u64) -> bool {
+    // SAFETY: The endpoint is live on this COM thread; activation requests only its meter.
+    let peak = unsafe { endpoint.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) }
+        .and_then(|meter| {
+            // SAFETY: The endpoint meter is live on this COM thread.
+            unsafe { meter.GetPeakValue() }
+        });
+    match peak {
+        Ok(peak) => {
+            eprintln!("render_snapshot_qpc_100ns={qpc} selected_endpoint={name:?} endpoint_meter_peak={peak:.6}");
+            true
+        }
+        Err(error) => {
+            eprintln!("render_snapshot_qpc_100ns={qpc} selected_endpoint={name:?} endpoint_meter_error={:?}", error.code());
+            false
+        }
+    }
+}
+
+fn scan_endpoint(
+    endpoint: &IMMDevice,
+    name: &str,
+    parents: &HashMap<u32, u32>,
+    root: u32,
+    qpc: u64,
+    active: &mut u32,
+    errors: &mut u32,
+) -> Result<()> {
     // SAFETY: The endpoint is live and supports activating an audio session manager.
     let manager: IAudioSessionManager2 = unsafe { endpoint.Activate(CLSCTX_ALL, None) }?;
     // SAFETY: The manager and returned enumerator are live on the same COM thread.
@@ -112,12 +160,12 @@ fn scan_endpoint(
             });
             match peak {
                 Ok(peak) => eprintln!(
-                    "render_snapshot_ms={ms} endpoint={name:?} session_index={index} pid={pid} scope={scope} meter_peak={peak:.6}"
+                    "render_snapshot_qpc_100ns={qpc} endpoint={name:?} session_index={index} pid={pid} scope={scope} meter_peak={peak:.6}"
                 ),
                 Err(error) => {
                     *errors += 1;
                     eprintln!(
-                        "render_snapshot_ms={ms} endpoint={name:?} session_index={index} pid={pid} scope={scope} meter_error={:?}",
+                        "render_snapshot_qpc_100ns={qpc} endpoint={name:?} session_index={index} pid={pid} scope={scope} meter_error={:?}",
                         error.code()
                     );
                 }
@@ -127,7 +175,7 @@ fn scan_endpoint(
         if let Err(error) = result {
             *errors += 1;
             eprintln!(
-                "render_snapshot_ms={ms} endpoint={name:?} session_index={index} error={:?}",
+                "render_snapshot_qpc_100ns={qpc} endpoint={name:?} session_index={index} error={:?}",
                 error.code()
             );
         }
