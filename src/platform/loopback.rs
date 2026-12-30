@@ -158,7 +158,9 @@ fn activate(pid: u32, trace: Trace) -> io::Result<IAudioClient> {
             },
         },
     };
-    let variant = PROPVARIANT {
+    // Like the Microsoft loopback sample, this VT_BLOB borrows stack storage.
+    // The projection's outer Drop calls PropVariantClear, which would free that storage.
+    let variant = ManuallyDrop::new(PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
             Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
                 vt: VT_BLOB,
@@ -171,7 +173,7 @@ fn activate(pid: u32, trace: Trace) -> io::Result<IAudioClient> {
                 ..Default::default()
             }),
         },
-    };
+    });
     let (send, receive) = mpsc::sync_channel(1);
     let handler: IActivateAudioInterfaceCompletionHandler = Activation(send, trace).into();
     trace.stage("ActivateAudioInterfaceAsync");
@@ -181,7 +183,7 @@ fn activate(pid: u32, trace: Trace) -> io::Result<IAudioClient> {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&variant),
+            Some(&*variant),
             &handler,
         )
     }
