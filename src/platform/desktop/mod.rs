@@ -60,6 +60,7 @@ thread_local! {
 }
 
 const WAKE: u32 = WM_APP + 1;
+const SUBTITLE_CLOSED: u32 = WM_APP + 2;
 const OPEN: usize = 101;
 const START: usize = 102;
 const STOP: usize = 103;
@@ -128,8 +129,13 @@ impl Banner {
 }
 
 enum Mode {
-    File { duration: Option<u64> },
-    Live { mic_stop: Option<Arc<AtomicBool>> },
+    File {
+        duration: Option<u64>,
+    },
+    Live {
+        mic_stop: Option<Arc<AtomicBool>>,
+        updates: Arc<worker::LiveUpdates>,
+    },
 }
 
 struct Job {
@@ -337,6 +343,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
     unsafe {
         match msg {
             WAKE => {}
+            SUBTITLE_CLOSED => enqueue(Pending::Action(SUBTITLE_CLOSED as usize)),
             WM_ERASEBKGND => {
                 let mut rect = RECT::default();
                 let _ = GetClientRect(window, &mut rect);
@@ -409,6 +416,7 @@ impl Drop for Ui {
             job.stop.store(true, Ordering::Relaxed);
             if let Mode::Live {
                 mic_stop: Some(stop),
+                ..
             } = job.mode
             {
                 stop.store(true, Ordering::Relaxed);

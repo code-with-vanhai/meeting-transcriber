@@ -2,6 +2,8 @@
 
 mod export;
 #[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) mod live_delivery;
+#[cfg(any(test, all(windows, feature = "desktop")))]
 pub(crate) mod live_time;
 #[cfg(any(test, all(windows, feature = "desktop")))]
 pub(crate) mod source;

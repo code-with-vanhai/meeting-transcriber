@@ -48,7 +48,7 @@ impl Ui {
 
     fn live_running_mic(&self, job: &Job) -> bool {
         match job.mode {
-            Mode::Live { ref mic_stop } => mic_stop
+            Mode::Live { ref mic_stop, .. } => mic_stop
                 .as_ref()
                 .is_some_and(|stop| !stop.load(Ordering::Relaxed)),
             Mode::File { .. } => false,
@@ -184,7 +184,7 @@ impl Ui {
     }
 
     pub(super) fn live_begin(&mut self) {
-        self.live_refresh();
+        // Start on the endpoint actually displayed; capture opens this ID or reports its loss.
         let Some(endpoint) = self.live_selected() else {
             return;
         };
@@ -192,24 +192,26 @@ impl Ui {
         let mic_stop = self
             .live_mic_checked()
             .then(|| Arc::new(AtomicBool::new(false)));
+        let updates = Arc::new(worker::LiveUpdates::default());
         let mode = Mode::Live {
             mic_stop: mic_stop.clone(),
+            updates: Arc::clone(&updates),
         };
         let lang = self.language();
-        self.live.anchor = None;
-        self.live.lost_at = None;
-        self.live.headphones_dismissed = false;
-        self.live.gaps = 0;
-        self.live.clock_second = None;
         let name = format!("{}.txt", settings::live_name());
         let source = settings::documents()
             .map(|folder| folder.join(&name))
             .unwrap_or_else(|| PathBuf::from(&name));
         if !self.begin(mode, move |stop, tx| {
-            worker::run_live(&id, mic_stop.as_deref(), lang, stop, tx)
+            worker::run_live(&id, mic_stop.as_deref(), lang, stop, tx, &updates)
         }) {
             return;
         }
+        self.live.anchor = None;
+        self.live.lost_at = None;
+        self.live.headphones_dismissed = false;
+        self.live.gaps = 0;
+        self.live.clock_second = None;
         self.source_path = Some(source);
         set(self.start, "Bắt đầu");
         self.status("Đang tải mô hình…");
@@ -282,10 +284,15 @@ impl Ui {
                 self.live.lost_at = Some(clock(at));
                 let banner = Banner {
                     kind: Kind::Error,
-                    text: format!(
-                        "× Đã ngừng thu lúc {}. Nội dung được giữ lại; không tự thu lại.",
-                        clock(at)
-                    ),
+                    text: if stopped {
+                        "× Đã dừng. Phần đã chép được giữ lại; xem chi tiết về đoạn chưa chép."
+                            .into()
+                    } else {
+                        format!(
+                            "× Đã ngừng thu lúc {}. Nội dung được giữ lại; không tự thu lại.",
+                            clock(at)
+                        )
+                    },
                     detail: Some(error.to_string()),
                     actions: [None, None],
                 };
@@ -293,7 +300,6 @@ impl Ui {
             }
             Ok(()) => self.status("✓ Đã dừng. Phần đã chép được giữ lại; chưa xuất tệp nào."),
         }
-        let _ = stopped;
         self.live_describe();
     }
 }

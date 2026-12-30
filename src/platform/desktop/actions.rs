@@ -99,6 +99,7 @@ impl Ui {
                     self.run_aux(aux);
                 }
             }
+            x if x == SUBTITLE_CLOSED as usize => self.controls(),
             x if x == WM_CLOSE as usize => self.close(),
             x if x == WM_SIZE as usize => self.layout(false),
             x if x == WM_DPICHANGED as usize || x == WM_SETTINGCHANGE as usize => {
@@ -131,6 +132,7 @@ impl Ui {
                 }
                 if let Some(Mode::Live {
                     mic_stop: Some(stop),
+                    ..
                 }) = self.job.as_ref().map(|job| &job.mode)
                 {
                     stop.store(true, Ordering::Relaxed);

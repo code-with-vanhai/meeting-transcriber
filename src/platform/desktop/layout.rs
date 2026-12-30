@@ -174,17 +174,19 @@ impl Ui {
             if live {
                 place(self.partial_box, 0, bottom + gap, width, 2 * row);
             }
-            place(
+            let _ = SetWindowPos(
                 self.end,
-                width - dip(120),
+                Some(HWND_TOP),
+                margin + width - dip(120),
                 bottom - row - gap,
                 dip(120),
                 row,
+                SWP_NOACTIVATE,
             );
         }
     }
 
-    fn controls_all(&self) -> [HWND; 25] {
+    fn controls_all(&self) -> [HWND; 26] {
         [
             self.tips,
             self.tabs,
@@ -202,6 +204,7 @@ impl Ui {
             self.start,
             self.stop,
             self.details,
+            self.error_text,
             self.aux1,
             self.aux2,
             self.copy,

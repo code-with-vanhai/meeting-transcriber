@@ -178,7 +178,7 @@ fn drain(
         samples.clear();
         if has(AUDCLNT_BUFFERFLAGS_SILENT) {
             samples.resize(frames as usize, 0);
-        } else {
+        } else if !data.is_null() {
             // SAFETY: A non-silent packet supplies frames of initialized mono 16-bit PCM
             // until ReleaseBuffer; the stream converts to that format.
             let bytes = unsafe { std::slice::from_raw_parts(data, frames as usize * 2) };
@@ -193,6 +193,11 @@ fn drain(
         }
         // SAFETY: GetBuffer above acquired exactly these frames on the same thread.
         unsafe { stream.ReleaseBuffer(frames) }.map_err(stream_error)?;
+        if samples.is_empty() {
+            return Err(io::Error::other(
+                "Thiết bị trả về gói âm thanh không có dữ liệu.",
+            ));
+        }
         let duration = frames as u64 * SAMPLE_TICKS;
         // An uncertain timestamp is placed by the clock at the packet's end; a discontinuity
         // never moves the timeline backwards.

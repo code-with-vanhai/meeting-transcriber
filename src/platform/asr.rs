@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tinyasr::{Event, Models, Word};
+use tinyasr::{Event, Vad, Word};
 
 use super::{asr_turn::Recognizer, audio};
 use crate::core::{Cue, Transcript};
@@ -32,20 +32,27 @@ impl Language {
     }
 }
 
+pub(super) struct Models {
+    pub(super) decoder: tinyasr::Models,
+    pub(super) idle_vad: Vad,
+}
+
 pub(super) fn models(model_dir: &Path, lang: Language) -> io::Result<Models> {
-    let mut models = Models::load_file(
-        model_dir.join(lang.model()),
-        model_dir.join("silero_vad.onnx"),
-    )
-    .map_err(|error| {
-        io::Error::other(format!(
-            "load {} from {}: {error}",
-            lang.model(),
-            model_dir.display()
-        ))
-    })?;
+    let vad_path = model_dir.join("silero_vad.onnx");
+    let mut models =
+        tinyasr::Models::load_file(model_dir.join(lang.model()), &vad_path).map_err(|error| {
+            io::Error::other(format!(
+                "load {} from {}: {error}",
+                lang.model(),
+                model_dir.display()
+            ))
+        })?;
     models.set_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(4)));
-    Ok(models)
+    let idle_vad = Vad::from_onnx(&std::fs::read(vad_path)?).map_err(io::Error::other)?;
+    Ok(Models {
+        decoder: models,
+        idle_vad,
+    })
 }
 
 pub(super) fn transcribe(input: &Path, model_dir: &Path, lang: Language) -> io::Result<Vec<Cue>> {
@@ -69,7 +76,7 @@ pub(super) fn transcribe(input: &Path, model_dir: &Path, lang: Language) -> io::
     })?;
     result?;
     let start = Instant::now();
-    engine.finish(|event, offset| commit(&mut transcript, event, offset));
+    engine.finish(|event, offset| commit(&mut transcript, event, offset))?;
     inference += start.elapsed();
     let duration_ms = samples * 1000 / u64::from(tinyasr::SAMPLE_RATE);
     eprintln!(

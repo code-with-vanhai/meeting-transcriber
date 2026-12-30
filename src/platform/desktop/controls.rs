@@ -246,7 +246,14 @@ impl Ui {
             let _ = EnableWindow(self.refresh, !running);
             let _ = EnableWindow(self.source, !running && self.live_has_devices());
             let _ = EnableWindow(self.mic, !running);
+            let _ = EnableWindow(self.language, !running);
             let _ = EnableWindow(self.subtitles, !file && (running || has_text));
+            send(
+                self.topmost,
+                BM_SETCHECK,
+                usize::from(subtitles::topmost(self.sub)),
+                0,
+            );
             let _ = EnableWindow(self.topmost, subtitles::is_open(self.sub));
             let can_stop = self
                 .job

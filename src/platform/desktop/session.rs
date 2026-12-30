@@ -86,6 +86,7 @@ impl Ui {
             job.stop.store(true, Ordering::Relaxed);
             if let Mode::Live {
                 mic_stop: Some(mic_stop),
+                ..
             } = &job.mode
             {
                 mic_stop.store(true, Ordering::Relaxed);
@@ -100,7 +101,13 @@ impl Ui {
         let mut latest = None;
         loop {
             let received = match self.job.as_ref() {
-                Some(job) => job.inbox.try_recv(),
+                Some(job) => match &job.mode {
+                    Mode::Live { updates, .. } => updates
+                        .mailbox
+                        .take()
+                        .map_or_else(|| job.inbox.try_recv(), |update| Ok(Event::Live(update))),
+                    Mode::File { .. } => job.inbox.try_recv(),
+                },
                 None => return,
             };
             let event = match received {
@@ -135,21 +142,18 @@ impl Ui {
                 Event::Progress(elapsed, cues) if file => {
                     self.file_progress(elapsed, cues, stopping)
                 }
-                Event::Live(partial, finals, elapsed, gaps) if !file => {
-                    self.live_event(elapsed, gaps);
-                    if !finals.is_empty() {
+                Event::Live(update) if !file => {
+                    self.live_event(update.elapsed, update.gaps);
+                    if !update.finals.is_empty() {
                         let first = self.cues.is_empty();
-                        self.append(&desktop_text(&finals, false));
-                        self.cues.extend(finals);
+                        self.append(&desktop_text(&update.finals, false));
+                        self.cues.extend(update.finals);
                         self.unsaved = true;
                         if first {
                             self.controls();
                         }
                     }
-                    if partial.is_none() {
-                        self.show_partial(None);
-                    }
-                    latest = Some(partial);
+                    latest = Some(update.partial);
                 }
                 Event::Finished(cues, result, stopped) => {
                     self.settle(&cues);
@@ -473,7 +477,10 @@ impl Ui {
     }
 
     pub(super) fn close(&mut self) {
-        if self.job.is_some() {
+        if let Some(job) = &self.job {
+            if let Mode::Live { updates, .. } = &job.mode {
+                updates.closing.store(true, Ordering::Relaxed);
+            }
             self.closing = true;
             self.stop();
         } else if self.confirm_discard() {

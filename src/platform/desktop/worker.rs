@@ -8,7 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::core::{Cue, Transcript};
+use crate::core::{
+    live_delivery::{Mailbox, Update},
+    Cue, Transcript,
+};
 
 use super::super::{
     asr::{self, Language},
@@ -24,11 +27,17 @@ pub(super) enum Event {
     Running(Option<u64>),
     Progress(u64, Vec<Cue>),
     /// Partial, new finals, elapsed ms and confirmed discontinuity count.
-    Live(Option<Cue>, Vec<Cue>, u64, u64),
+    Live(Update),
     Finished(Vec<Cue>, io::Result<()>, bool),
 }
 
-fn load(lang: Language) -> io::Result<tinyasr::Models> {
+#[derive(Default)]
+pub(super) struct LiveUpdates {
+    pub(super) mailbox: Mailbox,
+    pub(super) closing: AtomicBool,
+}
+
+fn load(lang: Language) -> io::Result<asr::Models> {
     let mut dir = std::env::current_exe()?;
     dir.set_file_name("models");
     for name in [lang.model(), "silero_vad.onnx"] {
@@ -84,7 +93,7 @@ pub(super) fn run(input: &Path, lang: Language, stop: &AtomicBool, tx: &SyncSend
         )?;
         result?;
         if !stopped() {
-            engine.finish(|event, offset| asr::commit(&mut transcript, event, offset));
+            engine.finish(|event, offset| asr::commit(&mut transcript, event, offset))?;
         }
         Ok(())
     })();

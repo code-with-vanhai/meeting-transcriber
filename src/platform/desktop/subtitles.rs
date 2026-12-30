@@ -383,6 +383,12 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             WM_DESTROY => {
                 save(window);
+                let _ = PostMessageW(
+                    Some(sub(window).owner),
+                    super::SUBTITLE_CLOSED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
                 LRESULT(0)
             }
             WM_NCDESTROY => {
@@ -408,6 +414,7 @@ unsafe fn menu(window: HWND, at: POINT) {
             return;
         };
         let state = sub(window);
+        let owner = state.owner;
         let check = if state.topmost {
             MF_CHECKED
         } else {
@@ -428,16 +435,12 @@ unsafe fn menu(window: HWND, at: POINT) {
             None,
         );
         let _ = DestroyMenu(menu);
+        if !is_open(window) {
+            return;
+        }
         match chosen.0 as u32 {
             1 => {
-                let value = !sub(window).topmost;
-                set_topmost(window, value);
-                let _ = PostMessageW(
-                    Some(sub(window).owner),
-                    WM_COMMAND,
-                    WPARAM(super::TOPMOST),
-                    LPARAM(0),
-                );
+                let _ = PostMessageW(Some(owner), WM_COMMAND, WPARAM(super::TOPMOST), LPARAM(0));
             }
             2 => zoom(window, 1),
             3 => zoom(window, -1),

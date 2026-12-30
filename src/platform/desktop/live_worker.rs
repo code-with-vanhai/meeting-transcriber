@@ -3,7 +3,7 @@ use std::{
     io::{self, Write},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
     thread::{self, ScopedJoinHandle},
     time::{Duration, Instant},
@@ -11,9 +11,10 @@ use std::{
 
 use tinyasr::Event as AsrEvent;
 
-use super::{load, Event};
+use super::{load, Event, LiveUpdates};
 use crate::{
     core::{
+        live_delivery::{drain_tail, Update},
         live_time::{AudioBudget, Timeline},
         Cue,
     },
@@ -27,6 +28,7 @@ use crate::{
 const QUEUE: usize = 2048;
 const MIC_BATCH: usize = 16;
 const TICK: Duration = Duration::from_millis(40);
+const STOP_GRACE: Duration = Duration::from_millis(750);
 const UI: Duration = Duration::from_millis(250);
 const METRICS: Duration = Duration::from_secs(1);
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
@@ -55,10 +57,11 @@ impl<'scope> Channel<'scope> {
         id: Option<&'scope str>,
         stop: &'scope AtomicBool,
         queued: &'scope AudioBudget,
+        wake: &'scope SyncSender<()>,
     ) -> Self {
         let (send, inbox) = mpsc::sync_channel(QUEUE);
         let handle = scope.spawn(move || {
-            live_capture::capture(id, stop, |time, samples, discontinuity| {
+            let result = live_capture::capture(id, stop, |time, samples, discontinuity| {
                 let n = samples.len() as u64;
                 if !queued.reserve(n) {
                     return Err(overload());
@@ -76,8 +79,13 @@ impl<'scope> Channel<'scope> {
                             io::Error::new(io::ErrorKind::Interrupted, "Phiên chép đã đóng.")
                         }
                     }
-                })
-            })
+                })?;
+                let _ = wake.try_send(());
+                Ok(())
+            });
+            drop(send);
+            let _ = wake.try_send(());
+            result
         });
         Self {
             inbox,
@@ -95,18 +103,34 @@ impl<'scope> Channel<'scope> {
         self.queued.queued_ms()
     }
 
-    fn finish(self, feed: &mut Feed<'_>) -> io::Result<()> {
-        let mut result = Ok(());
-        while let Ok(packet) = self.inbox.recv() {
-            if result.is_ok() {
-                result = self.accept(feed, packet);
-            }
-        }
+    fn finish(
+        self,
+        feed: &mut Feed<'_>,
+        deadline: Instant,
+        closing: &AtomicBool,
+    ) -> io::Result<()> {
         let capture = self
             .handle
             .join()
-            .map_err(|_| io::Error::other("Luồng thu âm dừng bất ngờ."))?;
-        result.and(capture)
+            .map_err(|_| io::Error::other("Luồng thu âm dừng bất ngờ."))
+            .and_then(|result| result);
+        let packets = self.inbox.try_iter().inspect(|packet| {
+            self.queued.release(packet.samples.len() as u64);
+        });
+        let (result, dropped) = drain_tail(
+            packets,
+            capture,
+            || !closing.load(Relaxed) && Instant::now() < deadline,
+            |packet| feed.packet(packet),
+        );
+        if dropped {
+            let notice = "Một phần âm thanh chưa được chép khi dừng.";
+            return Err(io::Error::other(match result {
+                Ok(()) => notice.to_owned(),
+                Err(error) => format!("{error} {notice}"),
+            }));
+        }
+        result
     }
 }
 
@@ -150,7 +174,7 @@ impl<'a> Feed<'a> {
             self.gaps += 1;
         }
         self.packets += 1;
-        self.silence(pad);
+        self.silence(pad)?;
         self.mono.clear();
         self.mono
             .extend(packet.samples.into_iter().map(|s| f32::from(s) / 32768.0));
@@ -165,17 +189,18 @@ impl<'a> Feed<'a> {
         result
     }
 
-    fn silence(&mut self, count: u64) {
+    fn silence(&mut self, count: u64) -> io::Result<()> {
         if count == 0 {
-            return;
+            return Ok(());
         }
         let start = Instant::now();
         let mut events = Vec::new();
         self.engine
-            .silence(count, |event, offset| events.push((event, offset)));
+            .silence(count, |event, offset| events.push((event, offset)))?;
         self.inference += start.elapsed();
         self.time.advance(count);
         self.apply(events);
+        Ok(())
     }
 
     fn apply(&mut self, events: Vec<(AsrEvent, i64)>) {
@@ -186,7 +211,7 @@ impl<'a> Feed<'a> {
                     if let Some(mut cue) = asr::cue(words.iter(), offset) {
                         cue.start_ms = cue.start_ms.max(self.last_end);
                         cue.end_ms = cue.end_ms.min(self.time.fed_ms());
-                        if cue.end_ms > cue.start_ms {
+                        if cue.end_ms > cue.start_ms && !cue.text.is_empty() {
                             self.last_end = cue.end_ms;
                             cue.text.push_str(self.suffix);
                             self.ready.push(cue);
@@ -195,10 +220,12 @@ impl<'a> Feed<'a> {
                     }
                 }
                 AsrEvent::Partial { open, tail } => {
-                    let next = asr::cue(open.iter().chain(&tail), offset).map(|mut cue| {
-                        cue.text.push_str(self.suffix);
-                        cue
-                    });
+                    let next = asr::cue(open.iter().chain(&tail), offset)
+                        .filter(|cue| !cue.text.is_empty())
+                        .map(|mut cue| {
+                            cue.text.push_str(self.suffix);
+                            cue
+                        });
                     let same = self.partial.as_ref().map(|cue| &cue.text)
                         == next.as_ref().map(|cue| &cue.text);
                     self.changed |= !same;
@@ -212,12 +239,13 @@ impl<'a> Feed<'a> {
         }
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self) -> io::Result<()> {
         let mut events = Vec::new();
         self.engine
-            .finish(|event, offset| events.push((event, offset)));
+            .finish(|event, offset| events.push((event, offset)))?;
         self.changed |= self.partial.take().is_some();
         self.apply(events);
+        Ok(())
     }
 }
 
@@ -271,8 +299,9 @@ pub(in crate::platform::desktop) fn run_live(
     lang: Language,
     stop: &AtomicBool,
     tx: &SyncSender<Event>,
+    updates: &LiveUpdates,
 ) {
-    let result = recognize(id, mic, lang, stop, tx);
+    let result = recognize(id, mic, lang, stop, updates);
     let (cues, result, user_stopped) =
         result.unwrap_or_else(|error| (Vec::new(), Err(error), false));
     let _ = tx.send(Event::Finished(cues, result, user_stopped));
@@ -285,7 +314,7 @@ fn recognize(
     mic: Option<&AtomicBool>,
     lang: Language,
     stop: &AtomicBool,
-    tx: &SyncSender<Event>,
+    updates: &LiveUpdates,
 ) -> io::Result<Outcome> {
     let models = load(lang)?;
     let mut metrics = Metrics::open()?;
@@ -300,11 +329,12 @@ fn recognize(
     }
     let (speaker_queued, mic_queued) = (AudioBudget::default(), AudioBudget::default());
     let mut cues = Vec::new();
+    let (wake, ready) = mpsc::sync_channel(1);
     let result = thread::scope(|scope| {
-        let speaker = Channel::start(scope, Some(id), stop, &speaker_queued);
-        let mut microphone = mic.map(|stop| Channel::start(scope, None, stop, &mic_queued));
+        let speaker = Channel::start(scope, Some(id), stop, &speaker_queued, &wake);
+        let mut microphone = mic.map(|stop| Channel::start(scope, None, stop, &mic_queued, &wake));
         let mut live = Live {
-            tx,
+            updates,
             cues: &mut cues,
             bytes: 0,
             last_ui: Instant::now() - METRICS,
@@ -319,8 +349,18 @@ fn recognize(
             if started.elapsed() >= MAX_SESSION {
                 break Err(io::Error::other("Đã đạt giới hạn 8 giờ cho một phiên."));
             }
-            match speaker.inbox.recv_timeout(TICK) {
+            if speaker.handle.is_finished()
+                || microphone.as_ref().is_some_and(|channel| {
+                    channel.handle.is_finished() && !mic.is_some_and(|stop| stop.load(Relaxed))
+                })
+            {
+                ended = true;
+                break Ok(());
+            }
+            let mut received = false;
+            match speaker.inbox.try_recv() {
                 Ok(packet) => {
+                    received = true;
                     if let Some(metrics) = metrics.as_mut() {
                         metrics.lag_max_ms = metrics
                             .lag_max_ms
@@ -328,10 +368,11 @@ fn recognize(
                     }
                     speaker.accept(&mut speaker_feed, packet)?;
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    speaker_feed.silence(speaker_feed.time.padding_for_idle(live_capture::now()?));
+                Err(TryRecvError::Empty) => {
+                    speaker_feed
+                        .silence(speaker_feed.time.padding_for_idle(live_capture::now()?))?;
                 }
-                Err(RecvTimeoutError::Disconnected) => {
+                Err(TryRecvError::Disconnected) => {
                     ended = true;
                     break Ok(());
                 }
@@ -339,10 +380,16 @@ fn recognize(
             let mut mic_closed = false;
             if let Some((channel, feed)) = microphone.as_ref().zip(mic_feed.as_mut()) {
                 for _ in 0..MIC_BATCH {
+                    if stop.load(Relaxed) {
+                        break;
+                    }
                     match channel.inbox.try_recv() {
-                        Ok(packet) => channel.accept(feed, packet)?,
+                        Ok(packet) => {
+                            received = true;
+                            channel.accept(feed, packet)?;
+                        }
                         Err(TryRecvError::Empty) => {
-                            feed.silence(feed.time.padding_for_idle(live_capture::now()?));
+                            feed.silence(feed.time.padding_for_idle(live_capture::now()?))?;
                             break;
                         }
                         Err(TryRecvError::Disconnected) => {
@@ -358,8 +405,8 @@ fn recognize(
                     break Ok(());
                 }
                 if let Some((channel, feed)) = microphone.take().zip(mic_feed.as_mut()) {
-                    channel.finish(feed)?;
-                    feed.flush();
+                    channel.finish(feed, Instant::now() + STOP_GRACE, &updates.closing)?;
+                    feed.flush()?;
                 }
             }
             let elapsed = started.elapsed().as_millis() as u64;
@@ -372,29 +419,54 @@ fn recognize(
                     microphone.as_ref().zip(mic_feed.as_ref()),
                 )?;
             }
+            if !received {
+                let _ = ready.recv_timeout(TICK);
+            }
         })();
         let user_stopped = !ended && run.is_ok() && stop.load(Relaxed);
         stop.store(true, Relaxed);
         if let Some(mic_stop) = mic {
             mic_stop.store(true, Relaxed);
         }
-        let speaker_result = speaker.finish(&mut speaker_feed);
+        let deadline = Instant::now()
+            + if user_stopped {
+                STOP_GRACE
+            } else {
+                Duration::ZERO
+            };
+        let speaker_result = speaker.finish(&mut speaker_feed, deadline, &updates.closing);
         let mic_result = match microphone.zip(mic_feed.as_mut()) {
-            Some((channel, feed)) => channel.finish(feed),
+            Some((channel, feed)) => channel.finish(feed, deadline, &updates.closing),
             None => Ok(()),
         };
-        if let Some(feed) = mic_feed.as_mut() {
-            feed.flush();
-        }
-        speaker_feed.flush();
+        let flush = if user_stopped && !updates.closing.load(Relaxed) {
+            let speaker_final = speaker_feed.flush();
+            let mic_final = mic_feed.as_mut().map_or(Ok(()), Feed::flush);
+            speaker_final.and(mic_final)
+        } else if speaker_feed.packets != 0 && speaker_feed.engine.active()
+            || mic_feed
+                .as_ref()
+                .is_some_and(|feed| feed.packets != 0 && feed.engine.active())
+        {
+            Err(io::Error::other(
+                "Đoạn âm thanh đang chép chưa được hoàn tất.",
+            ))
+        } else {
+            Ok(())
+        };
         cues.extend(take_ready(&mut speaker_feed, mic_feed.as_mut()));
-        (run.and(speaker_result).and(mic_result), user_stopped)
+        let result = [run, speaker_result, mic_result, flush]
+            .into_iter()
+            .filter_map(Result::err)
+            .reduce(|first, next| io::Error::other(format!("{first} {next}")))
+            .map_or(Ok(()), Err);
+        (result, user_stopped)
     });
     Ok((cues, result.0, result.1))
 }
 
 struct Live<'a> {
-    tx: &'a SyncSender<Event>,
+    updates: &'a LiveUpdates,
     cues: &'a mut Vec<Cue>,
     bytes: usize,
     last_ui: Instant,
@@ -428,9 +500,12 @@ impl Live<'_> {
         }
         self.gaps = gaps;
         self.last_ui = Instant::now();
-        self.tx
-            .send(Event::Live(partial, fresh, elapsed, gaps))
-            .map_err(io::Error::other)?;
+        self.updates.mailbox.publish(Update {
+            partial,
+            finals: fresh,
+            elapsed,
+            gaps,
+        });
         if self.bytes >= MAX_TEXT_BYTES {
             return Err(io::Error::other(
                 "Bản chép đã đạt giới hạn dung lượng của phiên.",

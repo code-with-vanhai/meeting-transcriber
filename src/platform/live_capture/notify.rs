@@ -61,7 +61,10 @@ fn same(text: PCWSTR, id: &str) -> bool {
 impl Client_Impl {
     fn flag(&self, trigger: bool, value: u8) -> Result<()> {
         if trigger {
-            self.0.state.store(value, Ordering::Relaxed);
+            let _ = self
+                .0
+                .state
+                .compare_exchange(0, value, Ordering::Relaxed, Ordering::Relaxed);
         }
         Ok(())
     }

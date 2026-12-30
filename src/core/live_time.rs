@@ -32,7 +32,7 @@ impl AudioBudget {
 }
 
 const TICKS_PER_SAMPLE: u64 = 625; // 16 kHz on the WASAPI 100 ns clock.
-const SILENCE_GUARD: u64 = 3_000_000; // Leave 300 ms for a packet still in flight.
+const SILENCE_GUARD: u64 = 5_000_000; // Leave 500 ms for a packet still in flight.
 const TIMESTAMP_JITTER: u64 = 32; // 2 ms; keep samples rather than trimming them.
 
 /// A flagged time jump between active packets is evidence of lost audio. A
@@ -110,11 +110,20 @@ mod tests {
         assert_eq!(speaker.padding_for_packet(origin + 625), Some(1));
         assert_eq!(mic.padding_for_packet(origin + 400_000), Some(640));
         assert_eq!(speaker.padding_for_idle(origin + 2_900_000), 0);
-        let pad = speaker.padding_for_idle(origin + 5_000_000);
+        let pad = speaker.padding_for_idle(origin + 7_000_000);
         assert_eq!(pad, 3200);
         speaker.advance(pad);
         assert_eq!(speaker.fed_ms(), 200);
         assert_eq!(speaker.padding_for_packet(origin + 2_400_000), Some(640));
+    }
+
+    #[test]
+    fn packet_delayed_350_ms_does_not_overlap_synthetic_silence() {
+        let origin = 10_000_000;
+        let mut mic = Timeline::new(origin);
+        let now = origin + 20_000_000;
+        mic.advance(mic.padding_for_idle(now));
+        assert_eq!(mic.padding_for_packet(now - 3_500_000), Some(2400));
     }
 
     #[test]
