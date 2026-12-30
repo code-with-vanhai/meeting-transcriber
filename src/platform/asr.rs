@@ -4,7 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tinyasr::{Event, Models, Options, Session, Word};
+use tinyasr::{Models, Transcription, Word, DEFAULT_BEAM};
+#[cfg(all(windows, feature = "desktop"))]
+use tinyasr::{Options, Session};
 
 use super::audio;
 use crate::core::{Cue, Transcript};
@@ -33,7 +35,7 @@ impl Language {
 }
 
 pub(super) fn models(model_dir: &Path, lang: Language) -> io::Result<Models> {
-    Models::load_file(
+    let mut models = Models::load_file(
         model_dir.join(lang.model()),
         model_dir.join("silero_vad.onnx"),
     )
@@ -43,32 +45,53 @@ pub(super) fn models(model_dir: &Path, lang: Language) -> io::Result<Models> {
             lang.model(),
             model_dir.display()
         ))
-    })
+    })?;
+    models.set_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(4)));
+    Ok(models)
 }
 
-pub(super) fn session(models: &Models, lang: Language) -> io::Result<Session<'_>> {
-    Session::new(models, lang.code(), Options::default()).map_err(io::Error::other)
+pub(super) fn file_session(models: &Models, lang: Language) -> io::Result<Transcription<'_>> {
+    Transcription::new(models, lang.code(), DEFAULT_BEAM).map_err(io::Error::other)
+}
+
+#[cfg(all(windows, feature = "desktop"))]
+pub(super) fn live_session(models: &Models, lang: Language) -> io::Result<Session<'_>> {
+    let start = Instant::now();
+    let options = Options {
+        clock: Some(Box::new(move || start.elapsed().as_secs_f64())),
+        low_cpu: true,
+        ..Options::default()
+    };
+    Session::new(models, lang.code(), options).map_err(io::Error::other)
 }
 
 pub(super) fn transcribe(input: &Path, model_dir: &Path, lang: Language) -> io::Result<Vec<Cue>> {
     let start = Instant::now();
     let models = models(model_dir, lang)?;
-    let mut engine = session(&models, lang)?;
+    let mut engine = file_session(&models, lang)?;
     let load = start.elapsed();
     let mut transcript = Transcript::default();
     let mut inference = Duration::ZERO;
     let mut samples = 0_u64;
     audio::stream(input, |chunk| {
         let start = Instant::now();
-        let events = engine.push(chunk);
+        engine.push(chunk);
+        for words in engine.by_ref() {
+            if let Some(cue) = cue(words.iter()) {
+                transcript.commit(cue);
+            }
+        }
         inference += start.elapsed();
         samples += chunk.len() as u64;
-        update(&mut transcript, events);
     })?;
     let start = Instant::now();
-    let events = engine.finish();
+    engine.finish();
+    for words in engine {
+        if let Some(cue) = cue(words.iter()) {
+            transcript.commit(cue);
+        }
+    }
     inference += start.elapsed();
-    update(&mut transcript, events);
     let duration_ms = samples * 1000 / u64::from(tinyasr::SAMPLE_RATE);
     eprintln!(
         "model_load_ms={:.2} inference_ms={:.2} audio_ms={duration_ms}",
@@ -78,37 +101,7 @@ pub(super) fn transcribe(input: &Path, model_dir: &Path, lang: Language) -> io::
     Ok(transcript.finish(duration_ms))
 }
 
-fn update(transcript: &mut Transcript, events: Vec<Event>) {
-    apply(transcript, events, |_, _| {});
-}
-
-pub(super) fn apply(
-    transcript: &mut Transcript,
-    events: Vec<Event>,
-    mut observe: impl FnMut(bool, &Cue),
-) {
-    for event in events {
-        match event {
-            Event::Commit(words) => {
-                if let Some(cue) = cue(words.iter()) {
-                    observe(true, &cue);
-                    transcript.commit(cue);
-                }
-            }
-            Event::Partial { open, tail } => {
-                let cue = cue(open.iter().chain(&tail));
-                if let Some(cue) = &cue {
-                    observe(false, cue);
-                }
-                transcript.revise(cue);
-            }
-            // Replace is only emitted when a paragraph model is loaded; this adapter does not load one.
-            Event::Replace(_) | Event::Eou { .. } => {}
-        }
-    }
-}
-
-fn cue<'a>(words: impl Iterator<Item = &'a Word>) -> Option<Cue> {
+pub(super) fn cue<'a>(words: impl Iterator<Item = &'a Word>) -> Option<Cue> {
     let mut words = words.peekable();
     let ms = |seconds: f32| (f64::from(seconds) * 1000.0).round() as u64;
     let start_ms = ms(words.peek()?.start);

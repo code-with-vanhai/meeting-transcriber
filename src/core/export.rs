@@ -30,9 +30,12 @@ pub(crate) fn srt(cues: &[Cue]) -> String {
     srt_with(cues, |output, text| output.push_str(text))
 }
 
-fn srt_with(cues: &[Cue], mut append_text: impl FnMut(&mut String, &str)) -> String {
+fn srt_with<'a>(
+    cues: impl IntoIterator<Item = &'a Cue>,
+    mut append_text: impl FnMut(&mut String, &str),
+) -> String {
     let mut output = String::new();
-    for (index, cue) in cues.iter().enumerate() {
+    for (index, cue) in cues.into_iter().enumerate() {
         let _ = write!(
             output,
             "{}\n{} --> {}\n",
@@ -80,26 +83,36 @@ pub(crate) fn desktop_text_suffix<'a>(shown: &[Cue], finished: &'a [Cue]) -> Opt
 
 #[cfg(any(test, all(windows, feature = "desktop")))]
 pub(crate) fn desktop_srt(cues: &[Cue]) -> String {
-    srt_with(cues, |output, text| {
-        let text = text.trim();
-        let count = text.chars().count();
-        let split = (count > 42)
-            .then(|| {
-                text.char_indices()
-                    .enumerate()
-                    .filter(|&(_, (_, c))| c.is_whitespace())
-                    .min_by_key(|&(i, _)| i.abs_diff(count / 2))
-                    .map(|(_, (byte, _))| byte)
-            })
-            .flatten();
-        if let Some(byte) = split {
-            output.push_str(text[..byte].trim_end());
-            output.push('\n');
-            output.push_str(text[byte..].trim_start());
-        } else {
-            output.push_str(text);
-        }
-    })
+    if cues.is_sorted_by_key(|cue| cue.start_ms) {
+        return srt_with(cues, wrap_subtitle);
+    }
+    // A mic cue can finalize after a later speaker cue. Export by timestamp without
+    // changing the displayed order or shortening either channel's speech.
+    let mut ordered: Vec<_> = cues.iter().collect();
+    ordered.sort_by_key(|cue| cue.start_ms);
+    srt_with(ordered, wrap_subtitle)
+}
+
+#[cfg(any(test, all(windows, feature = "desktop")))]
+fn wrap_subtitle(output: &mut String, text: &str) {
+    let text = text.trim();
+    let count = text.chars().count();
+    let split = (count > 42)
+        .then(|| {
+            text.char_indices()
+                .enumerate()
+                .filter(|&(_, (_, c))| c.is_whitespace())
+                .min_by_key(|&(i, _)| i.abs_diff(count / 2))
+                .map(|(_, (byte, _))| byte)
+        })
+        .flatten();
+    if let Some(byte) = split {
+        output.push_str(text[..byte].trim_end());
+        output.push('\n');
+        output.push_str(text[byte..].trim_start());
+    } else {
+        output.push_str(text);
+    }
 }
 
 #[cfg(test)]
@@ -163,7 +176,28 @@ mod tests {
     }
 
     #[test]
-    fn export_drops_partial_and_clamps_overlapping_cues_to_audio() {
+    fn live_srt_orders_late_mic_finals_without_truncating_overlapping_speech() {
+        let cues = [
+            Cue {
+                start_ms: 1000,
+                end_ms: 1800,
+                text: "Loa".into(),
+            },
+            Cue {
+                start_ms: 800,
+                end_ms: 1500,
+                text: "Tôi (micro)".into(),
+            },
+        ];
+        assert_eq!(
+            desktop_srt(&cues),
+            "1\n00:00:00,800 --> 00:00:01,500\nTôi (micro)\n\n2\n00:00:01,000 --> 00:00:01,800\nLoa\n\n"
+        );
+        assert!(desktop_text(&cues, false).starts_with("[00:00:01] Loa"));
+    }
+
+    #[test]
+    fn export_clamps_overlapping_cues_to_audio() {
         let cue = |start_ms, end_ms, text: &str| Cue {
             start_ms,
             end_ms,
@@ -174,10 +208,8 @@ mod tests {
             "1\n00:00:00,100 --> 00:00:00,400\nOne\n\n2\n00:00:02,000 --> 00:00:02,450\nTwo\n\n"
         );
         let mut session = Transcript::default();
-        session.revise(Some(cue(0, 700, "draft")));
         session.commit(cue(0, 1000, "Xin chào!"));
         session.commit(cue(990, 2100, "Hello."));
-        session.revise(Some(cue(2000, 3000, "never committed")));
         let cues = session.finish(2000);
         assert_eq!(
             txt(&cues),

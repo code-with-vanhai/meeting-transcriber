@@ -1,0 +1,448 @@
+//! Detached read-only subtitle window: two latest finals plus the partial line.
+
+use std::{io, ops::Deref};
+
+use windows::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::{
+            BeginPaint, CreateFontIndirectW, DeleteObject, DrawTextW, EndPaint, FillRect,
+            GetTextMetricsW, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode,
+            SetTextColor, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
+            MONITOR_DEFAULTTONULL, PAINTSTRUCT, TEXTMETRICW, TRANSPARENT,
+        },
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{HiDpi::*, WindowsAndMessaging::*},
+    },
+};
+
+use super::{settings, theme::Kind};
+
+const DEFAULT_SIZE: u32 = 20;
+const MIN_SIZE: i32 = 12;
+const MAX_SIZE: i32 = 36;
+
+struct Sub {
+    owner: HWND,
+    font: HFONT,
+    size: i32,
+    topmost: bool,
+    lines: [String; 2],
+    partial: String,
+}
+
+pub(super) fn is_open(window: HWND) -> bool {
+    // SAFETY: pure query on a possibly stale handle.
+    unsafe { IsWindow(Some(window)).as_bool() }
+}
+
+unsafe fn sub(window: HWND) -> &'static mut Sub {
+    // SAFETY: GWLP_USERDATA holds the Box allocated in WM_NCCREATE and freed in
+    // WM_NCDESTROY; the window procedure only runs between those two messages.
+    unsafe { &mut *(GetWindowLongPtrW(window, GWL_USERDATA) as *mut Sub) }
+}
+
+pub(super) fn open(owner: HWND, lines: [&str; 2], partial: &str) -> io::Result<HWND> {
+    let class = w!("MeetingTranscriber.Subtitles");
+    // SAFETY: all pointers outlive CreateWindowExW; the boxed state is adopted
+    // by the window procedure on WM_NCCREATE and freed on WM_NCDESTROY.
+    unsafe {
+        let instance = GetModuleHandleW(None).map_err(io::Error::other)?.into();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            lpszClassName: class,
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW).map_err(io::Error::other)?,
+            ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 {
+            let error = windows::core::Error::from_thread();
+            if error.code() != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+                return Err(io::Error::other(error));
+            }
+        }
+        let state = Box::new(Sub {
+            owner,
+            font: HFONT::default(),
+            size: settings::read(settings::SUB_SIZE).map_or(DEFAULT_SIZE as i32, |v| {
+                v.clamp(MIN_SIZE as u32, MAX_SIZE as u32) as i32
+            }),
+            topmost: settings::read(settings::SUB_TOPMOST).is_none_or(|v| v != 0),
+            lines: [lines[0].into(), lines[1].into()],
+            partial: partial.into(),
+        });
+        let topmost = state.topmost;
+        let mut state = Some(state);
+        let (x, y, width, height) = placement();
+        let window = CreateWindowExW(
+            WS_EX_TOOLWINDOW
+                | if topmost {
+                    WS_EX_TOPMOST
+                } else {
+                    WS_EX_NOPARENTNOTIFY
+                },
+            class,
+            w!("Phụ đề — Meeting Transcriber"),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
+            x,
+            y,
+            width,
+            height,
+            Some(owner),
+            None,
+            Some(instance),
+            Some((&mut state as *mut Option<Box<Sub>>).cast()),
+        )
+        .map_err(io::Error::other)?;
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        Ok(window)
+    }
+}
+
+/// Restores the saved rectangle when it still lies on a connected monitor,
+/// otherwise the bottom-right of the primary work area at the default size.
+fn placement() -> (i32, i32, i32, i32) {
+    // SAFETY: screen geometry queries only.
+    unsafe {
+        let dpi = GetDpiForSystem().max(96) as i32;
+        let scale = |n: i32| n * dpi / 96;
+        let saved = (
+            settings::read(settings::SUB_X),
+            settings::read(settings::SUB_Y),
+            settings::read(settings::SUB_W),
+            settings::read(settings::SUB_H),
+        );
+        if let (Some(x), Some(y), Some(w), Some(h)) = saved {
+            let point = POINT {
+                x: x as i32,
+                y: y as i32,
+            };
+            if w >= 360 && h >= 120 && !MonitorFromPoint(point, MONITOR_DEFAULTTONULL).is_invalid()
+            {
+                return (x as i32, y as i32, w as i32, h as i32);
+            }
+        }
+        let mut work = RECT::default();
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut work as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        (
+            work.right - scale(656),
+            work.bottom - scale(184),
+            scale(640),
+            scale(168),
+        )
+    }
+}
+
+pub(super) fn text(window: HWND, lines: [&str; 2], partial: &str) {
+    if !is_open(window) {
+        return;
+    }
+    // SAFETY: window is live; strings are copied out before the next message.
+    unsafe {
+        let sub = sub(window);
+        sub.lines[0] = lines[0].into();
+        sub.lines[1] = lines[1].into();
+        sub.partial = partial.into();
+        let _ = InvalidateRect(Some(window), None, true);
+    }
+}
+
+pub(super) fn zoom(window: HWND, delta: i32) {
+    if !is_open(window) {
+        return;
+    }
+    // SAFETY: window is live; the font is recreated at the new size.
+    unsafe {
+        let sub = sub(window);
+        let size = if delta == 0 {
+            DEFAULT_SIZE as i32
+        } else {
+            (sub.size + delta).clamp(MIN_SIZE, MAX_SIZE)
+        };
+        if size != sub.size {
+            sub.size = size;
+            settings::write(settings::SUB_SIZE, size as u32);
+            rebuild_font(window);
+            let _ = InvalidateRect(Some(window), None, true);
+        }
+    }
+}
+
+pub(super) fn topmost(window: HWND) -> bool {
+    // SAFETY: window is live when called.
+    if !is_open(window) {
+        return false;
+    }
+    // SAFETY: window is live after the check above.
+    unsafe { sub(window).topmost }
+}
+
+pub(super) fn set_topmost(window: HWND, value: bool) {
+    if !is_open(window) {
+        return;
+    }
+    // SAFETY: window is live; the flag and the extended style are kept in sync.
+    unsafe {
+        sub(window).topmost = value;
+        settings::write(settings::SUB_TOPMOST, u32::from(value));
+        let _ = SetWindowPos(
+            window,
+            Some(if value { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub(super) fn save(window: HWND) {
+    if !is_open(window) {
+        return;
+    }
+    // SAFETY: window is live; only its outer rectangle is read.
+    unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(window, &mut rect).is_ok() {
+            let store = [
+                (settings::SUB_X, rect.left),
+                (settings::SUB_Y, rect.top),
+                (settings::SUB_W, rect.right - rect.left),
+                (settings::SUB_H, rect.bottom - rect.top),
+            ];
+            for (name, value) in store {
+                settings::write(name, value as u32);
+            }
+        }
+    }
+}
+
+unsafe fn rebuild_font(window: HWND) {
+    // SAFETY: window is live between WM_NCCREATE and WM_NCDESTROY; metrics and
+    // font calls only touch this thread's GDI state.
+    unsafe {
+        let sub = sub(window);
+        let dpi = GetDpiForWindow(window).max(96) as i32;
+        let mut metrics = NONCLIENTMETRICSW {
+            cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+        if SystemParametersInfoForDpi(
+            SPI_GETNONCLIENTMETRICS.0,
+            metrics.cbSize,
+            Some((&mut metrics as *mut NONCLIENTMETRICSW).cast()),
+            0,
+            dpi as u32,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let mut logfont = metrics.lfMessageFont;
+        logfont.lfHeight = -((sub.size * dpi + 48) / 96);
+        let font = CreateFontIndirectW(&logfont);
+        if font.0.is_null() {
+            return;
+        }
+        if !sub.font.0.is_null() {
+            let _ = DeleteObject(sub.font.into());
+        }
+        sub.font = font;
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+/// Keeps at most `max` characters, dropping from the front at a word boundary.
+fn clip(text: &str, max: usize) -> &str {
+    let count = text.chars().count();
+    if count <= max {
+        return text;
+    }
+    let skip = count - max;
+    let start = text.char_indices().nth(skip).map_or(0, |(i, _)| i);
+    text[start..].trim_start()
+}
+
+unsafe fn paint(window: HWND) {
+    // SAFETY: window is live; hdc stays valid until EndPaint in this function.
+    unsafe {
+        let sub = sub(window);
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(window, &mut ps);
+        let dpi = GetDpiForWindow(window).max(1);
+        let inset = 8 * dpi as i32 / 96;
+        // SAFETY: hdc is valid until EndPaint; all buffers live until then.
+        FillRect(hdc, &ps.rcPaint, super::theme::brush(Kind::Face));
+        SetBkMode(hdc, TRANSPARENT);
+        let old = SelectObject(hdc, sub.font.into());
+        let mut tm = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(hdc, &mut tm);
+        let mut rect = RECT::default();
+        let _ = GetClientRect(window, &mut rect);
+        rect.left += inset;
+        rect.right -= inset;
+        rect.top += inset;
+        let block = ((rect.bottom - rect.top - inset) / 3).max(1);
+        let limit = ((rect.right - rect.left) / tm.tmAveCharWidth.max(1)).max(1) as usize;
+        let lines = [
+            (sub.lines[0].deref(), Kind::Dim),
+            (sub.lines[1].deref(), Kind::Neutral),
+            (sub.partial.deref(), Kind::Partial),
+        ];
+        for (text, kind) in lines {
+            let bottom = rect.top + block;
+            if !text.is_empty() {
+                SetTextColor(
+                    hdc,
+                    windows::Win32::Foundation::COLORREF(super::theme::text_color(kind)),
+                );
+                let mut data = wide(clip(text, limit));
+                let mut area = RECT { bottom, ..rect };
+                DrawTextW(
+                    hdc,
+                    &mut data,
+                    &mut area,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+            rect.top = bottom;
+        }
+        SelectObject(hdc, old);
+        let _ = EndPaint(window, &ps);
+    }
+}
+
+unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: each arm validates its own pointers; the boxed state exists from
+    // WM_NCCREATE until WM_NCDESTROY and every other message lies in between.
+    unsafe {
+        match msg {
+            WM_NCCREATE => {
+                let create = &*(lp.0 as *const CREATESTRUCTW);
+                let state = &mut *create.lpCreateParams.cast::<Option<Box<Sub>>>();
+                let Some(state) = state.take() else {
+                    return LRESULT(0);
+                };
+                SetWindowLongPtrW(window, GWL_USERDATA, Box::into_raw(state) as isize);
+                let handled = DefWindowProcW(window, msg, wp, lp);
+                if handled.0 == 0 {
+                    return handled;
+                }
+                rebuild_font(window);
+                LRESULT(1)
+            }
+            WM_ERASEBKGND => {
+                let mut rect = RECT::default();
+                let _ = GetClientRect(window, &mut rect);
+                FillRect(HDC(wp.0 as _), &rect, super::theme::brush(Kind::Face));
+                LRESULT(1)
+            }
+            WM_PAINT => {
+                paint(window);
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let rect = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(
+                    window,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                rebuild_font(window);
+                let _ = InvalidateRect(Some(window), None, true);
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO => {
+                let dpi = GetDpiForWindow(window).max(96) as i32;
+                let info = &mut *(lp.0 as *mut MINMAXINFO);
+                info.ptMinTrackSize.x = 360 * dpi / 96;
+                info.ptMinTrackSize.y = 120 * dpi / 96;
+                LRESULT(0)
+            }
+            WM_CONTEXTMENU => {
+                let point = POINT {
+                    x: lp.0 as i16 as i32,
+                    y: (lp.0 >> 16) as i16 as i32,
+                };
+                menu(window, point);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                save(window);
+                LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                let state = SetWindowLongPtrW(window, GWL_USERDATA, 0) as *mut Sub;
+                if !state.is_null() {
+                    let state = Box::from_raw(state);
+                    if !state.font.0.is_null() {
+                        let _ = DeleteObject(state.font.into());
+                    }
+                }
+                DefWindowProcW(window, msg, wp, lp)
+            }
+            _ => DefWindowProcW(window, msg, wp, lp),
+        }
+    }
+}
+
+/// Right-click menu: topmost toggle and subtitle size (keyboard equivalents shown).
+unsafe fn menu(window: HWND, at: POINT) {
+    // SAFETY: popup menu and cursor queries on this thread; the owner is live.
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let state = sub(window);
+        let check = if state.topmost {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        let _ = AppendMenuW(menu, MF_STRING | check, 1, w!("Luôn trên cùng"));
+        let _ = AppendMenuW(menu, MF_STRING | MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, 2, w!("Chữ lớn hơn (Ctrl+Plus)"));
+        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Chữ nhỏ hơn (Ctrl+Minus)"));
+        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Cỡ mặc định (Ctrl+0)"));
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            at.x,
+            at.y,
+            None,
+            window,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        match chosen.0 as u32 {
+            1 => {
+                let value = !sub(window).topmost;
+                set_topmost(window, value);
+                let _ = PostMessageW(
+                    Some(sub(window).owner),
+                    WM_COMMAND,
+                    WPARAM(super::TOPMOST),
+                    LPARAM(0),
+                );
+            }
+            2 => zoom(window, 1),
+            3 => zoom(window, -1),
+            4 => zoom(window, 0),
+            _ => {}
+        }
+    }
+}

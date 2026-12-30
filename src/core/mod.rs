@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
 mod export;
+#[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) mod live_time;
+#[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) mod source;
 #[cfg(all(windows, feature = "desktop"))]
 pub(crate) use export::{clock, desktop_srt, desktop_text, desktop_text_suffix};
 pub(crate) use export::{srt, txt};
@@ -15,16 +19,10 @@ pub(crate) struct Cue {
 #[derive(Default)]
 pub(crate) struct Transcript {
     final_cues: Vec<Cue>,
-    partial: Option<Cue>,
 }
 
 impl Transcript {
-    pub fn revise(&mut self, cue: Option<Cue>) {
-        self.partial = cue;
-    }
-
     pub fn commit(&mut self, mut cue: Cue) {
-        self.partial = None;
         if let Some(previous) = self.final_cues.last() {
             cue.start_ms = cue.start_ms.max(previous.end_ms);
         }

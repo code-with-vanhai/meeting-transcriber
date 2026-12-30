@@ -43,24 +43,7 @@ impl Ui {
                         metrics.lfMessageFont.lfHeight * self.text_scale / 100;
                     let font = CreateFontIndirectW(&metrics.lfMessageFont);
                     if !font.0.is_null() {
-                        for control in [
-                            self.label,
-                            self.open,
-                            self.language_label,
-                            self.language,
-                            self.start,
-                            self.stop,
-                            self.progress,
-                            self.status,
-                            self.details,
-                            self.error_text,
-                            self.copy,
-                            self.txt,
-                            self.srt,
-                            self.transcript_label,
-                            self.end,
-                            self.edit,
-                        ] {
+                        for control in self.controls_all() {
                             send(control, WM_SETFONT, font.0 as usize, 1);
                         }
                         if !self.font.0.is_null() {
@@ -71,12 +54,18 @@ impl Ui {
                     }
                 }
             }
-            let (margin, gap) = (dip(16), dip(8));
+            let (margin, block, gap) = (dip(16), dip(12), dip(8));
             let row = dip(32).max(self.font_height + dip(12));
-            let detail_height = if self.expanded { 2 * row + gap } else { 0 };
+            let scale = self.text_scale;
+            let live = self.tab == Tab::Live;
+            let actions = self.banner.actions.iter().filter(|a| a.is_some()).count() as i32;
+            let has_detail = self.banner.detail.is_some();
+            let detail = if self.expanded { 2 * row + gap } else { 0 };
+            let banner = 2 * row + i32::from(actions > 0 || has_detail) * (row + gap);
+            let rows = 1 + 3 + 1 + 1 + 1 + banner / row + if live { 3 } else { 0 } + 2;
             let mut track = RECT {
-                right: dip(380) * self.text_scale / 100,
-                bottom: 2 * margin + 12 * row + 7 * gap + dip(10) + detail_height,
+                right: dip(380) * scale / 100,
+                bottom: 2 * margin + rows * row + dip(10) + 8 * block + 2 * gap + detail,
                 ..Default::default()
             };
             let _ = AdjustWindowRectExForDpi(
@@ -94,8 +83,7 @@ impl Ui {
             }
             let mut outer = RECT::default();
             if !IsZoomed(self.window).as_bool() && GetWindowRect(self.window, &mut outer).is_ok() {
-                let width = outer.right - outer.left;
-                let height = outer.bottom - outer.top;
+                let (width, height) = (outer.right - outer.left, outer.bottom - outer.top);
                 if width < min_width || height < min_height {
                     let _ = SetWindowPos(
                         self.window,
@@ -115,48 +103,114 @@ impl Ui {
             let place = |control, x, y, w: i32, h: i32| {
                 let _ = MoveWindow(control, margin + x, y, w.max(1), h.max(1), true);
             };
+            // tab → source/file → language + main action → progress → banner →
+            // transcript header → transcript (+ partial) → status row.
+            place(self.tabs, 0, y, width, row + dip(4));
+            y += row + dip(4) + block;
             place(self.label, 0, y, width, row);
-            y += row;
-            place(self.open, 0, y, width, row);
-            y += row + gap;
-            let half = (width - gap) / 2;
-            place(self.language_label, 0, y, half, row);
-            place(self.language, half + gap, y, half, row * 4);
-            y += row + gap;
-            place(self.start, 0, y, half, row);
-            place(self.stop, half + gap, y, half, row);
-            y += row + gap;
-            place(self.progress, 0, y, width, dip(10));
-            y += dip(10) + gap;
-            let detail_button = dip(96) * self.text_scale / 100;
-            let status_width = if self.error.is_some() {
-                width - detail_button - gap
-            } else {
-                width
-            };
-            place(self.status, 0, y, status_width, row * 3);
-            place(self.details, width - detail_button, y, detail_button, row);
-            y += 3 * row + gap;
-            if self.expanded {
-                place(self.error_text, 0, y, width, 2 * row);
-                y += detail_height;
-            }
+            place(self.open, 0, y + row + gap, width, row);
             let third = (width - 2 * gap) / 3;
-            place(self.copy, 0, y, third, row);
-            place(self.txt, third + gap, y, third, row);
+            let label_width = width / 2;
+            place(self.source_label, 0, y, label_width, row);
             place(
-                self.srt,
-                2 * (third + gap),
+                self.source,
+                label_width + gap,
                 y,
+                width - label_width - gap,
+                row * 7,
+            );
+            let live_y = y + if live { row } else { 0 };
+            place(self.source_hint, 0, y + row, width, row);
+            place(self.refresh, 0, live_y + row + gap, third, row);
+            place(
+                self.subtitles,
+                third + gap,
+                live_y + row + gap,
                 width - 2 * (third + gap),
                 row,
             );
+            place(self.topmost, width - third, live_y + row + gap, third, row);
+            place(self.mic, 0, live_y + 2 * (row + gap), width, row);
+            y = live_y + 3 * row + 2 * gap + block;
+            let half = (width - gap) / 2;
+            place(self.language_label, 0, y, half, row);
+            place(self.language, half + gap, y, half, row);
+            y += row + block;
+            place(self.start, 0, y, half, row);
+            place(self.stop, half + gap, y, half, row);
+            y += row + block;
+            place(self.progress, 0, y, width, dip(10));
+            y += dip(10) + block;
+            place(self.status, 0, y, width, 2 * row);
+            y += 2 * row + gap;
+            if actions > 0 || has_detail {
+                place(self.aux1, 0, y, third, row);
+                place(self.aux2, third + gap, y, width - 2 * (third + gap), row);
+                place(self.details, width - third, y, third, row);
+                y += row + gap;
+            }
+            if self.expanded {
+                place(self.error_text, 0, y, width, 2 * row);
+                y += detail;
+            }
+            y += block - gap;
+            let label_width = dip(72) * scale / 100;
+            place(self.transcript_label, 0, y, label_width, row);
+            let rest = (width - label_width - gap).max(1);
+            let third = (rest - 2 * gap) / 3;
+            place(self.copy, label_width + gap, y, third, row);
+            place(self.txt, label_width + gap + third + gap, y, third, row);
+            place(
+                self.srt,
+                label_width + gap + 2 * (third + gap),
+                y,
+                rest - 2 * (third + gap),
+                row,
+            );
             y += row + gap;
-            place(self.transcript_label, 0, y, width, row);
-            y += row;
-            let end_y = (rect.bottom - row - margin).max(y + row + gap);
-            place(self.edit, 0, y, width, end_y - gap - y);
-            place(self.end, 0, end_y, width, row);
+            let partial_height = if live { 2 * row + gap } else { 0 };
+            let bottom = rect.bottom - margin - partial_height;
+            place(self.edit, 0, y, width, bottom - y);
+            if live {
+                place(self.partial_box, 0, bottom + gap, width, 2 * row);
+            }
+            place(
+                self.end,
+                width - dip(120),
+                bottom - row - gap,
+                dip(120),
+                row,
+            );
         }
+    }
+
+    fn controls_all(&self) -> [HWND; 25] {
+        [
+            self.tips,
+            self.tabs,
+            self.label,
+            self.open,
+            self.source_label,
+            self.source_hint,
+            self.source,
+            self.refresh,
+            self.subtitles,
+            self.topmost,
+            self.mic,
+            self.language_label,
+            self.language,
+            self.start,
+            self.stop,
+            self.details,
+            self.aux1,
+            self.aux2,
+            self.copy,
+            self.txt,
+            self.srt,
+            self.edit,
+            self.end,
+            self.partial_box,
+            self.status,
+        ]
     }
 }

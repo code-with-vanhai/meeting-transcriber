@@ -1,11 +1,17 @@
+mod actions;
+mod controls;
 mod dialogs;
 mod layout;
+mod live;
 mod session;
+mod settings;
+mod subtitles;
+mod theme;
 mod worker;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io,
     path::PathBuf,
     sync::{
@@ -13,6 +19,7 @@ use std::{
         mpsc, Arc,
     },
     thread,
+    time::Instant,
 };
 
 use windows::{
@@ -20,7 +27,8 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            CreateFontIndirectW, DeleteObject, UpdateWindow, COLOR_WINDOW, HBRUSH, HFONT,
+            CreateFontIndirectW, DeleteObject, FillRect, InvalidateRect, RedrawWindow,
+            UpdateWindow, HDC, HFONT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
         },
         UI::{
             Controls::*,
@@ -34,6 +42,7 @@ use windows::{
 
 use super::asr::Language;
 use crate::core::{clock, desktop_srt, desktop_text, desktop_text_suffix, Cue};
+use theme::Kind;
 use worker::Event;
 
 enum Pending {
@@ -46,7 +55,10 @@ thread_local! {
     // while an action owns &mut Ui, so drain only from the outer loop.
     static PENDING: RefCell<VecDeque<Pending>> = const { RefCell::new(VecDeque::new()) };
     static MIN_TRACK: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    static COLORS: RefCell<HashMap<usize, (Kind, Kind)>> = RefCell::new(HashMap::new());
+    static BANNER: Cell<(usize, Kind)> = const { Cell::new((0, Kind::Neutral)) };
 }
+
 const WAKE: u32 = WM_APP + 1;
 const OPEN: usize = 101;
 const START: usize = 102;
@@ -56,18 +68,90 @@ const TXT: usize = 105;
 const SRT: usize = 106;
 const DETAILS: usize = 107;
 const END: usize = 108;
+const LANGUAGE: usize = 109;
+const EDIT: usize = 110;
+const ERROR_TEXT: usize = 111;
+const AUX1: usize = 112;
+const AUX2: usize = 113;
+const REFRESH: usize = 114;
+const SUBTITLES: usize = 115;
+const TOPMOST: usize = 116;
+const MIC: usize = 117;
+const SOURCE: usize = 118;
+const TABS: usize = 119;
+const TABS_FILE: usize = 120;
+const TABS_LIVE: usize = 121;
+const ZOOM_IN: usize = 122;
+const ZOOM_OUT: usize = 123;
+const ZOOM_RESET: usize = 124;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tab {
+    File,
+    Live,
+}
+
+impl Tab {
+    fn from_index(index: LRESULT) -> Self {
+        if index.0 == 1 {
+            Tab::Live
+        } else {
+            Tab::File
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Aux {
+    MicOff,
+    Headphones,
+    Relocate,
+    Refresh,
+}
+
+struct Banner {
+    kind: Kind,
+    text: String,
+    detail: Option<String>,
+    actions: [Option<(Aux, &'static str)>; 2],
+}
+
+impl Banner {
+    fn plain(text: &str) -> Self {
+        Self {
+            kind: Kind::Neutral,
+            text: text.into(),
+            detail: None,
+            actions: [None, None],
+        }
+    }
+}
+
+enum Mode {
+    File { duration: Option<u64> },
+    Live { mic_stop: Option<Arc<AtomicBool>> },
+}
 
 struct Job {
     inbox: mpsc::Receiver<Event>,
     stop: Arc<AtomicBool>,
-    duration: Option<u64>,
-    source: Option<PathBuf>,
+    mode: Mode,
 }
 
-struct Ui {
+pub(super) struct Ui {
     window: HWND,
+    tips: HWND,
+    tabs: HWND,
+    tab: Tab,
     label: HWND,
     open: HWND,
+    source_label: HWND,
+    source_hint: HWND,
+    source: HWND,
+    refresh: HWND,
+    subtitles: HWND,
+    topmost: HWND,
+    mic: HWND,
     language_label: HWND,
     language: HWND,
     start: HWND,
@@ -75,24 +159,32 @@ struct Ui {
     progress: HWND,
     status: HWND,
     details: HWND,
+    aux1: HWND,
+    aux2: HWND,
     error_text: HWND,
+    transcript_label: HWND,
     copy: HWND,
     txt: HWND,
     srt: HWND,
-    transcript_label: HWND,
     edit: HWND,
+    partial_box: HWND,
     end: HWND,
     font: HFONT,
     font_height: i32,
     text_scale: i32,
     input: Option<PathBuf>,
-    source: Option<PathBuf>,
+    source_path: Option<PathBuf>,
     job: Option<Job>,
     cues: Vec<Cue>,
+    partial: Option<Cue>,
+    partial_at: Option<Instant>,
     unsaved: bool,
     closing: bool,
-    error: Option<(String, String)>,
+    banner: Banner,
     expanded: bool,
+    sub: HWND,
+    live: live::Live,
+    initialised: bool,
 }
 
 pub(super) fn run() -> io::Result<()> {
@@ -100,16 +192,17 @@ pub(super) fn run() -> io::Result<()> {
 }
 
 fn start() -> windows::core::Result<()> {
-    let class = w!("MeetingTranscriber.FileWindow");
-    let title = w!("Meeting Transcriber — Tệp");
+    let class = w!("MeetingTranscriber.Main");
+    let title = w!("Meeting Transcriber");
     // SAFETY: class fields and control initializers are live for each call; the UI
     // thread owns the parent and all its child windows for the message loop.
     unsafe {
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_PROGRESS_CLASS,
+            dwICC: ICC_PROGRESS_CLASS | ICC_TAB_CLASSES | ICC_WIN95_CLASSES,
         })
         .ok()?;
+        theme::refresh();
         let instance = windows::Win32::Foundation::HINSTANCE(
             windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?.0,
         );
@@ -118,7 +211,6 @@ fn start() -> windows::core::Result<()> {
             lpszClassName: class,
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as usize as _),
             ..Default::default()
         };
         if RegisterClassW(&wc) == 0 {
@@ -150,9 +242,13 @@ fn start() -> windows::core::Result<()> {
             SWP_NOMOVE | SWP_NOZORDER,
         )?;
         DragAcceptFiles(window, true);
+        if SetTimer(Some(window), 1, 100, None) == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        ui.initial_tab();
         let _ = ShowWindow(window, SW_SHOW);
         let _ = UpdateWindow(window);
-        let _ = SetFocus(Some(ui.open));
+        let _ = SetFocus(Some(ui.first_focus()));
         let mut msg = MSG::default();
         loop {
             match GetMessageW(&mut msg, None, 0, 0).0 {
@@ -160,14 +256,7 @@ fn start() -> windows::core::Result<()> {
                 0 => break,
                 _ => {}
             }
-            if msg.hwnd == window && msg.message == WM_TIMER && msg.wParam.0 == 1 {
-                ui.poll();
-            } else if !(msg.message == WM_KEYDOWN && ui.shortcut(msg.wParam.0)
-                || IsDialogMessageW(window, &msg).as_bool())
-            {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            ui.dispatch(&msg);
             while IsWindow(Some(window)).as_bool() {
                 let Some(event) = PENDING.with(|queue| queue.borrow_mut().pop_front()) else {
                     break;
@@ -182,8 +271,52 @@ fn start() -> windows::core::Result<()> {
                 }
             }
         }
+        theme::flush();
     }
     Ok(())
+}
+
+impl Ui {
+    fn dispatch(&mut self, msg: &MSG) {
+        let window = self.window;
+        let tooltip_range = WM_MOUSEFIRST..=WM_MOUSELAST;
+        // SAFETY: the message and all controls are live for this synchronous call.
+        unsafe {
+            if tooltip_range.contains(&msg.message) {
+                send(self.tips, TTM_RELAYEVENT, 0, msg as *const MSG as isize);
+            }
+            if msg.hwnd == window && msg.message == WM_TIMER && msg.wParam.0 == 1 {
+                self.tick();
+            } else if !(msg.message == WM_KEYDOWN && self.shortcut(msg.wParam.0))
+                && !IsDialogMessageW(window, msg).as_bool()
+            {
+                let _ = TranslateMessage(msg);
+                DispatchMessageW(msg);
+            }
+        }
+    }
+
+    fn initial_tab(&mut self) {
+        let tab = if settings::read(settings::TAB) == Some(1) {
+            Tab::Live
+        } else {
+            Tab::File
+        };
+        self.set_tab(tab);
+        // SAFETY: synchronous messages to live controls.
+        unsafe {
+            send(self.language, CB_SETCURSEL, 0, 0);
+            send(self.tabs, TCM_SETCURSEL, usize::from(tab == Tab::Live), 0);
+        }
+    }
+
+    fn first_focus(&self) -> HWND {
+        if self.tab == Tab::File {
+            self.open
+        } else {
+            self.start
+        }
+    }
 }
 
 unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -204,8 +337,34 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
     unsafe {
         match msg {
             WAKE => {}
-            WM_COMMAND if wp.0 >> 16 == 0 && (OPEN..=END).contains(&(wp.0 & 0xffff)) => {
-                enqueue(Pending::Action(wp.0));
+            WM_ERASEBKGND => {
+                let mut rect = RECT::default();
+                let _ = GetClientRect(window, &mut rect);
+                FillRect(HDC(wp.0 as _), &rect, theme::brush(Kind::Window));
+                return LRESULT(1);
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                let control = lp.0 as usize;
+                let (banner, kind) = BANNER.get();
+                if control == banner {
+                    return theme::ctl_color(HDC(wp.0 as _), kind, kind);
+                }
+                if let Some((face, text)) = COLORS.with(|c| c.borrow().get(&control).copied()) {
+                    return theme::ctl_color(HDC(wp.0 as _), face, text);
+                }
+            }
+            WM_NOTIFY => {
+                let header = &*(lp.0 as *const NMHDR);
+                if header.idFrom == TABS && header.code == TCN_SELCHANGE {
+                    enqueue(Pending::Action(TABS));
+                }
+            }
+            WM_COMMAND => {
+                let id = wp.0 & 0xffff;
+                let code = wp.0 >> 16;
+                if code == 0 && (OPEN..=TABS).contains(&id) || code == 1 && id == SOURCE {
+                    enqueue(Pending::Action(id));
+                }
             }
             WM_DROPFILES => {
                 enqueue(Pending::Drop(dialogs::dropped(HDROP(wp.0 as _))));
@@ -244,226 +403,22 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
     LRESULT(0)
 }
 
-impl Ui {
-    fn new(window: HWND) -> windows::core::Result<Self> {
-        let child = |class, title, style, ex, id| {
-            // SAFETY: parent is owned by this thread; predefined control classes and titles are static.
-            unsafe {
-                CreateWindowExW(
-                    ex,
-                    class,
-                    title,
-                    WS_CHILD | WS_VISIBLE | style,
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some(window),
-                    Some(HMENU(id as _)),
-                    None,
-                    None,
-                )
-            }
-        };
-        let label = |title, style| {
-            child(
-                w!("STATIC"),
-                title,
-                WINDOW_STYLE(style | windows::Win32::System::SystemServices::SS_NOPREFIX.0),
-                WINDOW_EX_STYLE(0),
-                0,
-            )
-        };
-        let button = |title, id| child(w!("BUTTON"), title, WS_TABSTOP, WINDOW_EX_STYLE(0), id);
-        let mut ui = Self {
-            window,
-            label: label(
-                w!("Kéo thả WAV hoặc MP4 vào đây"),
-                windows::Win32::System::SystemServices::SS_PATHELLIPSIS.0,
-            )?,
-            open: button(w!("Chọn tệp… (Ctrl+O)"), OPEN)?,
-            language_label: label(w!("Ngôn ngữ"), 0)?,
-            language: child(
-                w!("COMBOBOX"),
-                w!(""),
-                WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-                WINDOW_EX_STYLE(0),
-                109,
-            )?,
-            start: button(w!("Chép lời"), START)?,
-            stop: button(w!("Dừng (Esc)"), STOP)?,
-            progress: child(
-                PROGRESS_CLASSW,
-                w!(""),
-                WINDOW_STYLE(0),
-                WINDOW_EX_STYLE(0),
-                0,
-            )?,
-            status: label(w!("Chọn tệp để bắt đầu."), 0)?,
-            details: button(w!("Chi tiết"), DETAILS)?,
-            error_text: child(
-                w!("EDIT"),
-                w!(""),
-                WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
-                WS_EX_CLIENTEDGE,
-                111,
-            )?,
-            copy: button(w!("Sao chép"), COPY)?,
-            txt: button(w!("Xuất TXT…"), TXT)?,
-            srt: button(w!("Xuất SRT…"), SRT)?,
-            transcript_label: label(w!("Bản chép · Ctrl+Shift+C / Ctrl+S / Ctrl+Shift+S"), 0)?,
-            edit: child(
-                w!("EDIT"),
-                w!(""),
-                WS_TABSTOP
-                    | WS_VSCROLL
-                    | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
-                WS_EX_CLIENTEDGE,
-                110,
-            )?,
-            end: button(w!("Về cuối (End)"), END)?,
-            font: HFONT::default(),
-            font_height: 0,
-            text_scale: 100,
-            input: None,
-            source: None,
-            job: None,
-            cues: Vec::new(),
-            unsaved: false,
-            closing: false,
-            error: None,
-            expanded: false,
-        };
-        // SAFETY: all messages are synchronous; string pointers remain valid until return.
-        unsafe {
-            for language in [w!("Tiếng Việt"), w!("English")] {
-                send(ui.language, CB_ADDSTRING, 0, language.0 as isize);
-            }
-            send(ui.language, CB_SETCURSEL, 0, 0);
-            send(ui.edit, EM_SETLIMITTEXT, i32::MAX as usize, 0);
-            send(ui.progress, PBM_SETRANGE32, 0, 100);
-        }
-        ui.layout(true);
-        ui.controls();
-        Ok(ui)
-    }
-
-    fn controls(&self) {
-        let running = self.job.is_some();
-        // SAFETY: each handle is a live control owned by this UI thread.
-        unsafe {
-            for control in [self.open, self.language] {
-                let _ = EnableWindow(control, !running);
-            }
-            let _ = EnableWindow(self.start, !running && self.input.is_some());
-            let can_stop = self
-                .job
-                .as_ref()
-                .is_some_and(|job| !job.stop.load(Ordering::Relaxed));
-            if !can_stop && GetFocus() == self.stop {
-                let _ = SetFocus(Some(self.edit));
-            }
-            let _ = EnableWindow(self.stop, can_stop);
-            let _ = EnableWindow(self.copy, unsafe_text_len(self.edit) != 0);
-            for control in [self.txt, self.srt] {
-                let _ = EnableWindow(control, !running && !self.cues.is_empty());
-            }
-            let focus = GetFocus();
-            if (!self.expanded && focus == self.error_text)
-                || (self.error.is_none() && focus == self.details)
-            {
-                let _ = SetFocus(Some(if self.error.is_some() {
-                    self.details
-                } else {
-                    self.edit
-                }));
-            }
-            let _ = ShowWindow(
-                self.error_text,
-                if self.expanded { SW_SHOW } else { SW_HIDE },
-            );
-            let _ = ShowWindow(
-                self.details,
-                if self.error.is_some() {
-                    SW_SHOW
-                } else {
-                    SW_HIDE
-                },
-            );
-        }
-    }
-
-    fn shortcut(&mut self, key: usize) -> bool {
-        // SAFETY: reads keyboard state and focus for this UI thread only.
-        unsafe {
-            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
-            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-            if GetKeyState(VK_MENU.0 as i32) < 0 {
-                return false;
-            }
-            let id = match (ctrl, key as u16) {
-                (true, 0x4f) => OPEN,
-                (true, 0x53) => {
-                    if shift {
-                        SRT
-                    } else {
-                        TXT
-                    }
-                }
-                (true, 0x43)
-                    if shift
-                        || GetFocus() == self.edit
-                            && selection(self.edit).0 == selection(self.edit).1 =>
-                {
-                    COPY
-                }
-                (true, 0x0d) => START,
-                (false, 0x1b) if self.job.is_some() => STOP,
-                (false, 0x23) if !shift && GetFocus() == self.edit => END,
-                _ => return false,
-            };
-            self.action(id);
-            true
-        }
-    }
-
-    fn action(&mut self, id: usize) {
-        match id {
-            OPEN if self.job.is_none() => match dialogs::file(self.window, None) {
-                Ok(Some(path)) => self.choose(path),
-                Ok(None) => {}
-                Err(error) => self.fail("Không mở được hộp thoại chọn tệp.", &error.to_string()),
-            },
-            START if self.job.is_none() => self.launch(),
-            STOP => self.stop(),
-            COPY => {
-                let text = read_text(self.edit);
-                if !text.is_empty() {
-                    if let Err(error) = dialogs::copy(self.window, &text) {
-                        self.fail("Không sao chép được bản chép.", &error.to_string());
-                    }
-                }
-            }
-            TXT | SRT if self.job.is_none() => {
-                self.export(id == SRT);
-            }
-            END => self.scroll_end(),
-            DETAILS => {
-                self.expanded = !self.expanded;
-                self.show_error();
-            }
-            x if x == WM_CLOSE as usize => self.close(),
-            x if x == WM_SIZE as usize => self.layout(false),
-            x if x == WM_DPICHANGED as usize || x == WM_SETTINGCHANGE as usize => self.layout(true),
-            _ => {}
-        }
-    }
-}
-
 impl Drop for Ui {
     fn drop(&mut self) {
-        // SAFETY: the message loop has exited; the parent is destroyed before freeing its font.
+        if let Some(job) = self.job.take() {
+            job.stop.store(true, Ordering::Relaxed);
+            if let Mode::Live {
+                mic_stop: Some(stop),
+            } = job.mode
+            {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+        // SAFETY: the message loop has exited; owned windows and the font go first.
         unsafe {
+            if subtitles::is_open(self.sub) {
+                let _ = DestroyWindow(self.sub);
+            }
             if IsWindow(Some(self.window)).as_bool() {
                 let _ = DestroyWindow(self.window);
             }
@@ -479,15 +434,6 @@ fn set(window: HWND, text: &str) {
     // SAFETY: the text buffer is NUL-terminated and lives through the synchronous call.
     unsafe {
         let _ = SetWindowTextW(window, PCWSTR(data.as_ptr()));
-    }
-}
-
-fn read_text(window: HWND) -> String {
-    // SAFETY: the buffer is sized to hold the full control text plus NUL; only this thread edits it.
-    unsafe {
-        let mut data = vec![0; unsafe_text_len(window) + 1];
-        let len = GetWindowTextW(window, &mut data) as usize;
-        String::from_utf16_lossy(&data[..len])
     }
 }
 

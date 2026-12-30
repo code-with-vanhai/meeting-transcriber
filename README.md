@@ -1,6 +1,6 @@
 # Meeting Transcriber
 
-Local transcription to timestamped UTF-8 TXT and SubRip. The CLI uses one language per run (Vietnamese by default, `--lang en` for English). The Windows developer probe can capture an explicitly selected process tree. It does not contact Teams, detect language, capture the microphone, or label speakers.
+Local Vietnamese or English transcription to TXT and SubRip. The Windows desktop app transcribes WAV/MP4 files or the sound playing on a selected Windows output device. It does not connect to Teams, detect language, identify speakers, or save raw live audio.
 
 ## Provision TinyASR models once
 
@@ -26,28 +26,36 @@ cargo build --locked --release
 
 The output directory must be new. It contains `transcript.txt` and `transcript.srt`; both are empty when there is no recognized speech. Stderr reports model loading and inference separately, excluding file decode and export from inference time. The Windows executable (`.exe`) uses Media Foundation for integer PCM WAV and the first audio track of MP4/AAC. It rejects timestamp gaps greater than 60 seconds. Other platforms accept integer PCM WAV only. Input PCM is mixed to mono and resampled to 16 kHz in bounded audio buffers.
 
-## Windows desktop: file transcription
+## Windows desktop
 
 Run `MeetingTranscriber-Desktop.exe` from the Windows package, or build with
 `cargo build --locked --release --features desktop` on Windows. For a GNU
 cross-build, target `x86_64-pc-windows-gnu` with MinGW installed (override
-`WINDRES` if the resource compiler uses another name). The default build remains
-the CLI and process-loopback probe.
+`WINDRES` if the resource compiler uses another name). The default build is
+the file CLI.
 
 Place the required decompressed files in `models` next to the EXE. The app
-never downloads them. Open or drop a PCM WAV or MP4/AAC, choose Vietnamese or
-English, and select **Chép lời**. **Esc** requests a stop; model loading or
-the current inference/decoder operation must finish before stopping. Committed
-text remains available. Copy or save TXT (UTF-8 with BOM) or SRT. The app does
-not record live audio.
+never downloads them.
 
-## Windows process-loopback probe
+- **Tệp:** Open or drop a PCM WAV or MP4/AAC file, choose Vietnamese or English,
+  and select **Chép lời**.
+- **Trực tiếp:** Select the output device and language, then select **Bắt đầu**.
+  This captures **all sound playing on that device**, including alerts, media and
+  other calls. Teams is not required. When Teams is active on one distinct
+  endpoint the app recommends it; otherwise it recommends the default output.
+  You can override the recommendation before recording.
+- The microphone is off by default. Enable it before starting to transcribe it
+  separately. Use headphones to avoid picked-up speaker audio being transcribed
+  again by the microphone.
+- **Dừng** or **Esc** stops; model loading or a current inference operation may
+  have to finish first. A lost output or overload stops the session rather than
+  switching inputs or silently skipping audio. Live sessions stop at eight
+  hours or about 2 MiB of transcript, whichever is first. Copy final text or
+  save TXT (UTF-8 with BOM) or SRT.
+- Use **Phụ đề tách rời** for a separate subtitle window; closing it does not
+  stop capture.
 
-```powershell
-.\meeting-transcriber.exe probe 1234 60 new-output-dir --models .\models --lang en
-```
-
-Requires Windows build 20348 or later. Supply the root PID of the process tree that renders the test audio; the probe does not discover Teams or fall back to system loopback. It stops on Ctrl+C, the duration limit, root exit, or capture failure. After capture starts, it exports recognized finals even on source loss or capture error and exits nonzero for those failures. Silence alone is not source loss. Diagnostics contain timings/counts, not recognized text. See [the Windows test runbook](docs/windows-probe.md).
+See [the Windows validation protocol](docs/windows-validation.md).
 
 ## Checks
 
@@ -58,6 +66,9 @@ cargo test
 cargo build --release
 ```
 
-The file decoder and process loopback supply normalized PCM to the ASR adapter. The std-only transcript core keeps provisional text out of final exports. SRT uses the word time boundaries reported by the model, clamped to observed audio and to avoid overlaps; it does not extend a cue to the start of the next one.
+Files use TinyASR’s offline transcriber, which applies voice activity detection
+before speech decoding. Live uses streaming partials and full-context finals.
+SRT uses model-reported times; concurrent speaker output and mic cues may
+overlap because they have independent timelines.
 
 Licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

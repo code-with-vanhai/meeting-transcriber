@@ -4,23 +4,15 @@ mod audio;
 mod desktop;
 #[cfg(any(test, all(windows, feature = "desktop")))]
 mod export_file;
-#[cfg(windows)]
-mod loopback;
-#[cfg(windows)]
-mod probe;
-#[cfg(windows)]
-mod render_sessions;
-#[cfg(any(windows, test))]
-mod signal;
-#[cfg(any(windows, test))]
-mod telemetry;
+#[cfg(all(windows, feature = "desktop"))]
+mod live_capture;
 
 use std::{env, fs, io, path::PathBuf};
 
 use crate::core::{srt, txt};
 use asr::Language;
 
-const USAGE: &str = "Usage: meeting-transcriber INPUT OUTPUT_DIR --models MODEL_DIR [--lang vi|en]\n       meeting-transcriber probe PID SECONDS OUTPUT_DIR --models MODEL_DIR [--lang vi|en]\nOUTPUT_DIR must not exist. Windows: WAV or MP4/AAC and process loopback probe; other platforms: PCM WAV.\n";
+const USAGE: &str = "Usage: meeting-transcriber INPUT OUTPUT_DIR --models MODEL_DIR [--lang vi|en]\nOUTPUT_DIR must not exist. Windows: WAV or MP4/AAC; other platforms: PCM WAV.\n";
 
 pub(crate) fn run() -> io::Result<()> {
     #[cfg(all(windows, feature = "desktop"))]
@@ -38,17 +30,6 @@ fn run_cli() -> io::Result<()> {
         print!("{USAGE}");
         return Ok(());
     }
-    let live = if input == "probe" {
-        let mut positive = || {
-            args.next()
-                .and_then(|arg| arg.to_str()?.parse::<std::num::NonZeroU32>().ok())
-                .map(std::num::NonZeroU32::get)
-                .ok_or_else(invalid)
-        };
-        Some((positive()?, positive()?))
-    } else {
-        None
-    };
     let output = PathBuf::from(args.next().ok_or_else(invalid)?);
     let mut lang = None;
     let mut models = None;
@@ -76,23 +57,6 @@ fn run_cli() -> io::Result<()> {
             io::ErrorKind::AlreadyExists,
             "output directory must not exist",
         ));
-    }
-    if let Some((pid, seconds)) = live {
-        #[cfg(windows)]
-        {
-            let _ctrl = loopback::Ctrl::install()?;
-            let (cues, outcome) = probe::run(pid, seconds, &models, lang)?;
-            export(&output, &cues)?;
-            return outcome;
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (pid, seconds);
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "probe requires Windows",
-            ));
-        }
     }
     if !fs::metadata(&input)?.is_file() {
         return Err(io::Error::new(

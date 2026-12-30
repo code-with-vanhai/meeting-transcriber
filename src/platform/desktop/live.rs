@@ -1,0 +1,357 @@
+//! Live tab: speaker endpoint selection, microphone opt-in, echo warning and
+//! session state. Capture itself lives in `live_capture`/`worker`.
+
+use super::super::live_capture;
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Live {
+    devices: Vec<Endpoint>,
+    /// Explicitly chosen endpoint id; survives refreshes while still present.
+    chosen: Option<String>,
+    lost_at: Option<String>,
+    pub(super) headphones_dismissed: bool,
+    gaps: u64,
+    anchor: Option<(u64, u64)>,
+    other_audible: bool,
+    clock_second: Option<u64>,
+    pub(super) export_srt: bool,
+}
+
+pub(super) struct Endpoint {
+    id: String,
+    name: String,
+    preferred: bool,
+    headphones: bool,
+}
+
+impl Ui {
+    pub(super) fn has_devices(&self) -> bool {
+        !self.live.devices.is_empty()
+    }
+
+    pub(super) fn live_has_devices(&self) -> bool {
+        !self.live.devices.is_empty()
+    }
+
+    pub(super) fn live_selected(&self) -> Option<&Endpoint> {
+        // SAFETY: synchronous query of a live combo box.
+        let index = unsafe { send(self.source, CB_GETCURSEL, 0, 0) }.0;
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| self.live.devices.get(index))
+    }
+
+    fn live_mic_checked(&self) -> bool {
+        // SAFETY: synchronous query of a live checkbox.
+        unsafe { send(self.mic, BM_GETCHECK, 0, 0) }.0 == BST_CHECKED.0 as isize
+    }
+
+    fn live_running_mic(&self, job: &Job) -> bool {
+        match job.mode {
+            Mode::Live { ref mic_stop } => mic_stop
+                .as_ref()
+                .is_some_and(|stop| !stop.load(Ordering::Relaxed)),
+            Mode::File { .. } => false,
+        }
+    }
+
+    /// Rescans render endpoints, keeping an explicit choice when it still exists.
+    pub(super) fn live_refresh(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        let previous = self.live.chosen.as_deref();
+        let scanned = live_capture::devices();
+        self.live.devices = match &scanned {
+            Ok(devices) => devices
+                .iter()
+                .map(|d| Endpoint {
+                    id: d.id.clone(),
+                    name: d.name.clone(),
+                    headphones: d.headphones,
+                    preferred: d.preferred,
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let select = if let Some(previous) = previous {
+            self.live
+                .devices
+                .iter()
+                .position(|endpoint| endpoint.id == previous)
+        } else {
+            self.live
+                .devices
+                .iter()
+                .position(|endpoint| endpoint.preferred)
+                .or_else(|| (!self.live.devices.is_empty()).then_some(0))
+        };
+        // SAFETY: synchronous combo box messages; the buffer outlives CB_ADDSTRING.
+        unsafe {
+            send(self.source, CB_RESETCONTENT, 0, 0);
+            for endpoint in &self.live.devices {
+                let mut text: Vec<u16> = endpoint.name.encode_utf16().chain(Some(0)).collect();
+                send(self.source, CB_ADDSTRING, 0, text.as_mut_ptr() as isize);
+            }
+            send(self.source, CB_SETCURSEL, select.unwrap_or(usize::MAX), 0);
+        }
+        self.live_describe();
+        self.controls();
+        if self.job.is_none() {
+            self.live_show_banner();
+        }
+    }
+
+    fn live_describe(&self) {
+        set(self.source_label, "Tiếng loa máy tính");
+    }
+
+    pub(super) fn live_changed(&mut self) {
+        self.live.chosen = self.live_selected().map(|e| e.id.clone());
+        self.live_describe();
+        if self.job.is_none() {
+            self.live_show_banner();
+        }
+        self.controls();
+    }
+
+    fn live_headphones(&self) -> bool {
+        self.live_selected().is_some_and(|e| e.headphones)
+    }
+
+    /// Single place deciding what the live banner shows.
+    pub(super) fn live_show_banner(&mut self) {
+        let running = self
+            .job
+            .as_ref()
+            .is_some_and(|j| matches!(j.mode, Mode::Live { .. }));
+        let mic = if running {
+            self.job.as_ref().is_some_and(|j| self.live_running_mic(j))
+        } else {
+            self.live_mic_checked()
+        };
+        let mut banner = if !self.has_devices() {
+            Banner {
+                kind: Kind::Warning,
+                text: "! Không có thiết bị phát âm thanh khả dụng. Kết nối thiết bị rồi làm mới."
+                    .into(),
+                detail: None,
+                actions: [Some((Aux::Refresh, "Làm mới")), None],
+            }
+        } else if self.live_selected().is_none() {
+            Banner {
+                kind: Kind::Warning,
+                text: "! Thiết bị đã chọn không còn khả dụng. Chọn thiết bị khác để bắt đầu."
+                    .into(),
+                detail: None,
+                actions: [None, None],
+            }
+        } else if mic && !(self.live_headphones() || self.live.headphones_dismissed) {
+            Banner {
+                kind: Kind::Warning,
+                text: "! Micro đang bật cùng loa ngoài: nội dung họp có thể bị chép hai lần. Dùng tai nghe hoặc tắt micro.".into(),
+                detail: None,
+                actions: [
+                    Some((Aux::MicOff, "Tắt micro")),
+                    Some((Aux::Headphones, "Tôi dùng tai nghe")),
+                ],
+            }
+        } else if running {
+            Banner::plain(
+                if self
+                    .job
+                    .as_ref()
+                    .is_some_and(|job| job.stop.load(Ordering::Relaxed))
+                {
+                    "Đang dừng… giữ phần đã chép."
+                } else {
+                    "● Đang thu… (Esc để dừng)"
+                },
+            )
+        } else if self.live.lost_at.is_some() {
+            return;
+        } else {
+            Banner::plain(if self.cues.is_empty() {
+                "Sẵn sàng (Ctrl+Enter để bắt đầu thu)."
+            } else {
+                "Phiên đã kết thúc. Xuất bản chép hoặc bắt đầu phiên mới (Ctrl+Enter)."
+            })
+        };
+        if running && self.live.other_audible {
+            banner
+                .text
+                .push_str(" · Có thể có âm thanh từ ứng dụng khác.");
+        }
+        if running && self.live.gaps != 0 {
+            banner.text.push_str(" · ! Thu âm có đoạn gián đoạn.");
+        }
+        self.apply_banner(banner);
+    }
+
+    pub(super) fn live_begin(&mut self) {
+        self.live_refresh();
+        let Some(endpoint) = self.live_selected() else {
+            return;
+        };
+        let id = endpoint.id.clone();
+        let mic_stop = self
+            .live_mic_checked()
+            .then(|| Arc::new(AtomicBool::new(false)));
+        let mode = Mode::Live {
+            mic_stop: mic_stop.clone(),
+        };
+        let lang = self.language();
+        self.live.anchor = None;
+        self.live.lost_at = None;
+        self.live.headphones_dismissed = false;
+        self.live.gaps = 0;
+        self.live.other_audible = false;
+        self.live.clock_second = None;
+        let name = format!("{}.txt", settings::live_name());
+        let source = settings::documents()
+            .map(|folder| folder.join(&name))
+            .unwrap_or_else(|| PathBuf::from(&name));
+        if !self.begin(mode, move |stop, tx| {
+            worker::run_live(&id, mic_stop.as_deref(), lang, stop, tx)
+        }) {
+            return;
+        }
+        self.source_path = Some(source);
+        set(self.start, "Bắt đầu");
+        self.status("Đang tải mô hình…");
+        self.bar(None);
+        self.live_describe();
+    }
+
+    pub(super) fn live_event(&mut self, elapsed: u64, other: bool, gaps: u64) {
+        let first = self.live.anchor.is_none();
+        if let Ok(now) = live_capture::now() {
+            self.live.anchor = Some((now, elapsed));
+        }
+        if first || other != self.live.other_audible || gaps != self.live.gaps {
+            self.live.other_audible = other;
+            self.live.gaps = gaps;
+            self.live_show_banner();
+        }
+    }
+
+    fn live_elapsed_ms(&self) -> Option<u64> {
+        let (at, elapsed) = self.live.anchor?;
+        let now = live_capture::now().ok()?;
+        Some(elapsed + now.saturating_sub(at) / 10_000)
+    }
+
+    /// REC clock in the source row; runs from the 100 ms UI timer.
+    pub(super) fn live_clock(&mut self) {
+        if !self
+            .job
+            .as_ref()
+            .is_some_and(|j| matches!(j.mode, Mode::Live { .. }))
+        {
+            return;
+        }
+        let Some(elapsed) = self.live_elapsed_ms() else {
+            return;
+        };
+        let second = elapsed / 1000;
+        if self.live.clock_second == Some(second) {
+            return;
+        }
+        self.live.clock_second = Some(second);
+        set(
+            self.source_label,
+            &format!("Tiếng loa máy tính  ·  ● REC {}", clock(elapsed)),
+        );
+    }
+
+    pub(super) fn live_finish(&mut self, result: io::Result<()>, stopped: bool) {
+        let at = self.live_elapsed_ms().unwrap_or(0);
+        self.live.anchor = None;
+        self.bar(Some(0));
+        set(
+            self.start,
+            if self.cues.is_empty() {
+                "Bắt đầu"
+            } else {
+                "Bắt đầu (phiên mới)"
+            },
+        );
+        match result {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound && self.live.clock_second.is_none() =>
+            {
+                self.fail(
+                    "Không mở được mô hình hoặc thiết bị âm thanh.",
+                    &error.to_string(),
+                )
+            }
+            Err(error) => {
+                self.live.lost_at = Some(clock(at));
+                let banner = Banner {
+                    kind: Kind::Error,
+                    text: format!(
+                        "× Đã ngừng thu lúc {}. Nội dung được giữ lại; không tự thu lại.",
+                        clock(at)
+                    ),
+                    detail: Some(error.to_string()),
+                    actions: [None, None],
+                };
+                self.apply_banner(banner);
+            }
+            Ok(()) => self.status("✓ Đã dừng. Phần đã chép được giữ lại; chưa xuất tệp nào."),
+        }
+        let _ = stopped;
+        self.live_describe();
+    }
+}
+
+impl Ui {
+    pub(super) fn refresh_devices(&mut self) {
+        self.live_refresh();
+    }
+
+    pub(super) fn source_changed(&mut self) {
+        self.live_changed();
+    }
+
+    pub(super) fn live_banner(&mut self) {
+        self.live_show_banner();
+    }
+
+    pub(super) fn live_start(&mut self) {
+        self.live_begin();
+    }
+
+    /// REC clock; called every timer tick.
+    pub(super) fn clock_tick(&mut self) {
+        self.live_clock();
+    }
+
+    pub(super) fn toggle_subtitles(&mut self) {
+        // SAFETY: the subtitle window is owned by this thread's main window.
+        unsafe {
+            if subtitles::is_open(self.sub) {
+                subtitles::save(self.sub);
+                let _ = DestroyWindow(self.sub);
+            } else {
+                match subtitles::open(self.window, self.subtitle_lines(), self.partial_text()) {
+                    Ok(window) => self.sub = window,
+                    Err(error) => self.fail("Không mở được phụ đề.", &error.to_string()),
+                }
+            }
+        }
+        self.controls();
+    }
+
+    pub(super) fn subtitle_lines(&self) -> [&str; 2] {
+        [
+            self.cues.iter().nth_back(1).map_or("", |c| c.text.as_str()),
+            self.cues.last().map_or("", |c| c.text.as_str()),
+        ]
+    }
+
+    pub(super) fn partial_text(&self) -> &str {
+        self.partial.as_ref().map_or("", |c| c.text.as_str())
+    }
+}
