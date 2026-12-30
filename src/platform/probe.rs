@@ -42,7 +42,10 @@ pub(super) fn run(
             Err(e) => *error.borrow_mut() = Some(e),
         }
     };
+    let trace = loopback::Trace::from_env();
+    trace.stage("pcm_setup");
     let mut pcm = Pcm::new(RATE, &mut feed)?;
+    trace.stage("worker_setup");
     const QUEUE_PACKETS: usize = 128;
     let outcome = thread::scope(|scope| {
         let (send, receive) = mpsc::sync_channel::<Packet>(QUEUE_PACKETS);
@@ -51,6 +54,7 @@ pub(super) fn run(
             loopback::capture(
                 pid,
                 Duration::from_secs(u64::from(seconds)),
+                trace,
                 || free.try_recv().unwrap_or_default(),
                 |packet| {
                     send.try_send(packet).map_err(|error| match error {

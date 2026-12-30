@@ -16,7 +16,9 @@ Get-Content .\SHA256SUMS | ForEach-Object {
 .\meeting-transcriber.exe .\fixtures\video-only.mp4 out-no-audio --models .\models --lang en
 ```
 
-The first two must exit 0 and export nonempty TXT/SRT. Compare recognized language and timestamps with the played fixtures; verify no SRT cue extends through silence to the next cue. The last must fail nonzero and create no output directory. Use a fresh output directory per run. Try an absent nonzero PID (confirm it is absent with `Get-Process`) and verify nonzero exit, no output directory, and no fallback capture.
+The first two must exit 0 and export nonempty TXT/SRT. Compare recognized language and timestamps with the played fixtures; verify no SRT cue extends through silence to the next cue. The last must fail nonzero and create no output directory. Use a fresh output directory per run. Try an absent nonzero PID (confirm with `Get-Process`); expect `process not found`, nonzero exit, no output directory, and no fallback capture. If Windows denies permission to open or activate an existing PID, expect `access denied`, not `process not found`.
+
+To diagnose a crash before `status=capturing`, set `$env:MEETING_TRANSCRIBER_WASAPI_TRACE = '1'` in the probe console and rerun from a local Windows folder. Save full stderr and `$LASTEXITCODE`; report the last `wasapi_stage` lines in order (the activation callback and wait markers can interleave). The markers identify the operation in flight, not necessarily the operation that corrupted the heap. Remove the variable after collecting the trace with `Remove-Item Env:MEETING_TRANSCRIBER_WASAPI_TRACE`.
 
 ## Short live probe
 

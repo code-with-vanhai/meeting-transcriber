@@ -12,7 +12,10 @@ use std::{
 use windows::{
     core::{implement, Interface, Ref, HRESULT, PCWSTR},
     Win32::{
-        Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_TIMEOUT},
+        Foundation::{
+            CloseHandle, ERROR_NO_MORE_FILES, E_ACCESSDENIED, E_INVALIDARG, HANDLE, WAIT_FAILED,
+            WAIT_TIMEOUT,
+        },
         Media::Audio::*,
         System::{
             Com::{
@@ -20,6 +23,10 @@ use windows::{
                 StructuredStorage::*, BLOB, COINIT_MULTITHREADED,
             },
             Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT},
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+                TH32CS_SNAPPROCESS,
+            },
             Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
             Threading::{
                 CreateEventW, OpenProcess, WaitForMultipleObjects, WaitForSingleObject,
@@ -39,6 +46,57 @@ impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: This wrapper owns the successfully opened handle and closes it once.
         let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn process_exists(pid: u32) -> windows::core::Result<bool> {
+    // SAFETY: Requests a system-wide process snapshot; the PID parameter is unused.
+    let snapshot = Handle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The snapshot is live and entry is writable with dwSize set.
+    let mut step = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+    loop {
+        match step {
+            Ok(()) if entry.th32ProcessID == pid => return Ok(true),
+            Ok(()) => {
+                // SAFETY: Same live snapshot and initialized entry used for enumeration.
+                step = unsafe { Process32NextW(snapshot.0, &mut entry) };
+            }
+            Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn process_error(pid: u32, error: windows::core::Error) -> io::Error {
+    match error.code() {
+        E_ACCESSDENIED => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("access denied for process PID {pid}: {error}"),
+        ),
+        E_INVALIDARG if matches!(process_exists(pid), Ok(false)) => io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("process not found: PID {pid}"),
+        ),
+        _ => io::Error::other(error),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Trace(bool);
+
+impl Trace {
+    pub(super) fn from_env() -> Self {
+        Self(std::env::var_os("MEETING_TRANSCRIBER_WASAPI_TRACE").is_some_and(|value| value == "1"))
+    }
+
+    pub(super) fn stage(self, stage: &str) {
+        if self.0 {
+            eprintln!("wasapi_stage={stage}");
+        }
     }
 }
 
@@ -74,7 +132,7 @@ extern "system" fn interrupt(event: u32) -> windows::core::BOOL {
 }
 
 #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
-struct Activation(mpsc::SyncSender<()>);
+struct Activation(mpsc::SyncSender<()>, Trace);
 
 impl IAgileObject_Impl for Activation_Impl {}
 
@@ -83,12 +141,14 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activation_Impl {
         &self,
         _: Ref<IActivateAudioInterfaceAsyncOperation>,
     ) -> windows::core::Result<()> {
+        self.1.stage("ActivateCompleted");
         let _ = self.0.try_send(());
         Ok(())
     }
 }
 
-fn activate(pid: u32) -> io::Result<IAudioClient> {
+fn activate(pid: u32, trace: Trace) -> io::Result<IAudioClient> {
+    trace.stage("activation_parameters");
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -113,7 +173,8 @@ fn activate(pid: u32) -> io::Result<IAudioClient> {
         },
     };
     let (send, receive) = mpsc::sync_channel(1);
-    let handler: IActivateAudioInterfaceCompletionHandler = Activation(send).into();
+    let handler: IActivateAudioInterfaceCompletionHandler = Activation(send, trace).into();
+    trace.stage("ActivateAudioInterfaceAsync");
     // SAFETY: The MTA is initialized; the virtual endpoint expects this VT_BLOB pointing to live
     // activation parameters for the call. The COM handler is agile and retained by the operation.
     let operation = unsafe {
@@ -124,19 +185,25 @@ fn activate(pid: u32) -> io::Result<IAudioClient> {
             &handler,
         )
     }
-    .map_err(io::Error::other)?;
+    .map_err(|error| process_error(pid, error))?;
+    trace.stage("activation_wait");
     receive
         .recv_timeout(Duration::from_secs(10))
         .map_err(io::Error::other)?;
     let mut status = HRESULT(0);
     let mut client = None;
-    // SAFETY: The completion callback has run and both outputs are initialized writable storage.
-    unsafe { operation.GetActivateResult(&mut status, &mut client) }.map_err(io::Error::other)?;
-    status.ok().map_err(io::Error::other)?;
-    client
+    trace.stage("GetActivateResult");
+    // SAFETY: Completion has been signaled and both outputs are initialized writable storage.
+    unsafe { operation.GetActivateResult(&mut status, &mut client) }
+        .map_err(|error| process_error(pid, error))?;
+    status.ok().map_err(|error| process_error(pid, error))?;
+    trace.stage("QueryInterface_IAudioClient");
+    let audio = client
         .ok_or_else(|| io::Error::other("activation returned no audio client"))?
         .cast()
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    trace.stage("activation_cleanup");
+    Ok(audio)
 }
 
 pub(super) struct Clock(i64);
@@ -165,25 +232,30 @@ pub(super) struct Packet {
 pub(super) fn capture(
     pid: u32,
     duration: Duration,
+    trace: Trace,
     mut take_buffer: impl FnMut() -> Vec<u8>,
     mut consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<io::Result<&'static str>> {
+    trace.stage("CoInitializeEx");
     // SAFETY: The CLI owns this thread and balances COM initialization with Apartment.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(io::Error::other)?;
     let _apartment = Apartment;
+    trace.stage("OpenProcess");
     // SAFETY: Opens a non-inheritable process handle with only SYNCHRONIZE access.
     let process = Handle(
         unsafe { OpenProcess(PROCESS_ACCESS_RIGHTS(0x0010_0000), false, pid) }
-            .map_err(io::Error::other)?,
+            .map_err(|error| process_error(pid, error))?,
     );
+    trace.stage("CreateEventW");
     // SAFETY: Creates an unnamed auto-reset event with default security attributes.
     let ready = Handle(
         unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.map_err(io::Error::other)?,
     );
-    let client = activate(pid).map_err(|e| {
-        io::Error::other(format!(
-            "process loopback activation (Windows build 20348 or later): {e}"
-        ))
+    let client = activate(pid, trace).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("process loopback activation (Windows build 20348 or later): {e}"),
+        )
     })?;
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -194,6 +266,7 @@ pub(super) fn capture(
         wBitsPerSample: 16,
         cbSize: 0,
     };
+    trace.stage("IAudioClient_Initialize");
     // SAFETY: This is a fresh client; the PCM format is valid and shared mode needs no period or session GUID.
     unsafe {
         client.Initialize(
@@ -208,10 +281,13 @@ pub(super) fn capture(
         )
     }
     .map_err(io::Error::other)?;
+    trace.stage("SetEventHandle");
     // SAFETY: Client was initialized for event callbacks; ready outlives client and capture.
     unsafe { client.SetEventHandle(ready.0) }.map_err(io::Error::other)?;
+    trace.stage("GetService_IAudioCaptureClient");
     // SAFETY: The initialized client is configured as a capture stream.
     let capture: IAudioCaptureClient = unsafe { client.GetService() }.map_err(io::Error::other)?;
+    trace.stage("WaitForSingleObject");
     // SAFETY: process owns a live waitable handle with SYNCHRONIZE access.
     let state = unsafe { WaitForSingleObject(process.0, 0) };
     if state != WAIT_TIMEOUT {
@@ -225,6 +301,7 @@ pub(super) fn capture(
             "stopped before capture",
         ));
     }
+    trace.stage("IAudioClient_Start");
     // SAFETY: Client and its event and capture service are initialized and alive.
     unsafe { client.Start() }.map_err(io::Error::other)?;
     let begin = Instant::now();
