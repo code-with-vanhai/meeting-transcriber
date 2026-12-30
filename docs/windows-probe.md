@@ -4,7 +4,7 @@ Cross-built in WSL for `x86_64-pc-windows-gnu`. This is not a Windows runtime re
 
 ## Prepare and test file import
 
-Unzip locally. Open PowerShell in the extracted folder. Verify each `SHA256SUMS` entry before running; provision models separately per `README.md` and verify their uncompressed checksums. Models and accounts are not in the ZIP. `REVISION.txt` identifies the two local commits and pinned model/runtime revisions.
+Unzip locally. Open PowerShell in the extracted folder. Verify each `SHA256SUMS` entry before running; provision models separately per `README.md` and verify their uncompressed checksums. Models and accounts are not in the ZIP. `REVISION.txt` identifies the packaged commit and pinned runtime revisions.
 
 ```powershell
 Get-Content .\SHA256SUMS | ForEach-Object {
@@ -23,7 +23,7 @@ To diagnose a crash before `status=capturing`, set `$env:MEETING_TRANSCRIBER_WAS
 ## Short live probe
 
 1. Open Teams Desktop, enter a personal test call and identify the rendering tree. In Task Manager → Details, or with the commands below, record the Teams image/PID and parent PID. Pick the topmost **Teams instance** owning the relevant renderer descendants (often `ms-teams.exe` with WebView2 descendants), not Explorer, a launcher shared by other apps, or an unrelated `msedgewebview2` instance. If the root remains alive but its renderer is replaced, verify whether its new process remains in the tree; this probe cannot infer call or renderer health from silence.
-2. Before Teams, prove isolation with two independent PowerShell processes: run the following playback command separately in each, substituting `en.wav` for the target and `vi.wav` for the decoy. Note each `$PID`. Start the probe in a third console targeting only the English PID. On first pass play the decoy alone (pause target playback at the prompt); next play both. The output must remain empty for the decoy-only run and must not contain decoy speech on the concurrent run. In the Teams run, play English only from the remote side and Vietnamese locally in an unrelated process; use distinct known phrases, repeat with local-only playback. Do not route decoy audio into the call. Keep mic off; no speaker or mic labels are supported by the probe.
+2. Before Teams, prove isolation with two independent PowerShell processes using different synthetic English phrases (or the same English fixture in non-overlapping playback phases). Note each `$PID`. Start an English diagnostic probe in a third console targeting only the target PID. Have the decoy play alone for at least 5 s with the target paused, then stop the decoy and play the target alone for at least 5 s. The first phase must have quiet measured signal and no transcription; the second must have signal and target transcription. For an additional simultaneous check, use distinct phrases. Different-language transcription alone is not evidence of isolation. Keep the mic off and do not route the decoy into the call.
 
 ```powershell
 Get-CimInstance Win32_Process | Where-Object {
@@ -35,11 +35,41 @@ $sample = [System.Media.SoundPlayer]::new((Resolve-Path .\fixtures\en.wav).Path)
 $sample.PlayLooping(); Read-Host 'Press Enter to stop playback'; $sample.Stop()
 # In the probe console (enter the PID actually chosen):
 $target = [uint32](Read-Host 'Target PID')
+$env:MEETING_TRANSCRIBER_PROBE_DIAGNOSTICS = '1'
 .\meeting-transcriber.exe probe $target 60 out-short --models .\models --lang en
+Remove-Item Env:MEETING_TRANSCRIBER_PROBE_DIAGNOSTICS
 ```
 
 3. Test duration expiry, Ctrl+C after hearing speech, and exit of the isolated target process while playing, as separate runs. Expect `status=stopped` with `reason=duration` or `reason=ctrl_c` (exit 0), or `status=source_lost` (nonzero) with accepted finals preserved. Start against a live but silent root to distinguish idle from lost source. A discontinuity/overflow is a distinct `status=capture_error` (nonzero); only the contiguous prefix is exported. For Teams, close the root process only in the isolated test session; leaving the call without exiting the root is not guaranteed to signal loss. There is no automatic restart.
 
+## Diagnose source, signal and ASR in one Teams call
+
+Keep the call and endpoint unchanged, mute the local mic and use only synthetic test phrases. First validate the isolated PowerShell control above. Then use two successive 60 s runs in the same call (one ASR per run); the remote reader repeats the same script on both runs after `status=capturing`:
+
+- 0–8 s: remote quiet, play the local English decoy only; stop it at 8 s.
+- 12–24 s: remote repeats “Hôm nay trời đẹp. Đây là cuộc gọi thử nghiệm.”
+- 32–44 s: remote repeats “The red bicycle is beside the blue door.”
+- Leave the remaining intervals quiet. Note actual phase changes relative to `status=capturing`; compare the appropriate language segment for each run.
+
+```powershell
+$target = [uint32](Read-Host 'Teams root PID')
+$env:MEETING_TRANSCRIBER_PROBE_DIAGNOSTICS = '1'
+foreach ($lang in 'vi', 'en') {
+    Read-Host "Ready to repeat the same call script ($lang)? Press Enter"
+    $run = Start-Process .\meeting-transcriber.exe `
+        -ArgumentList "probe $target 60 out-teams-$lang --models .\models --lang $lang" `
+        -RedirectStandardError "probe-teams-$lang.log" -NoNewWindow -Wait -PassThru
+    "lang=$lang exit=$($run.ExitCode)"
+}
+Remove-Item Env:MEETING_TRANSCRIBER_PROBE_DIAGNOSTICS
+```
+
+Watch live stderr in a second console with `Get-Content .\probe-teams-vi.log -Wait` once the file appears (then use the EN log for the second run). Use fresh output directories. Do not run both probes at once. This compares repeated speech, not identical PCM. No waveform is written; TXT/SRT may contain recognized test speech and should stay local.
+
+- `render_snapshot_ms` is monitor-relative. Every ~2 s, rows list active render endpoint ID, PID and `scope`; `unknown` covers ambiguous multiprocess/system sessions and snapshot races. This is a point-in-time advisory view, not proof a session belongs to the call or contributes samples. Review `errors`/`render_monitor_error`; a failed scan is not absence of render.
+- `signal_start_ms` is captured-audio-relative. `rms_fs` and `peak_fs` are normalized mono PCM levels before resampling/ASR, in 1 s windows plus any trailing partial window. Quiet means peak ≤ 0.001 (−60 dBFS); `signal_quiet_frames` counts frames in quiet windows. Zero total frames means no packets, not measured silence. A decoy-only window should be quiet.
+- During remote speech, active sessions only outside the tree plus quiet signal suggest checking the selected root. Active target-tree sessions plus quiet signal point to routing/capture or mute/downmix, not ASR. Clear signal following the remote script but no matching-language text points to ASR/model or input quality. If results conflict, compare with the PowerShell control; do not infer a root cause from active-session presence alone.
+- Treat diagnostic timing as instrumentation, not baseline latency; unset the flag for latency measurement.
 ## Measure latency and backlog
 
 Use separated speech bursts (leave ≥3 s quiet after each), at least 20 per language where practicable. Save only timing diagnostics if reporting results. `first_partial_n` / `first_partial_p95_ms` measure model-estimated first word onset to first nonempty partial; `natural_final_n` / `natural_final_p95_ms` measure model-estimated last word end to a spontaneous commit. Timing includes capture, queue and inference; boundaries use the captured audio clock (WASAPI QPC) and TinyASR word estimates, not a human stopwatch or remote send time. Report count and nearest-rank p95 together for both metrics; `None` means no usable sample. Report forced final count separately (stop/source loss flush, excluded from p95), missing-clock chunks and negative-delay samples. If independent timing matters, compare recognized boundaries against known speech on/off markers in the original fixture; do not treat these estimates as exact acoustic boundaries.

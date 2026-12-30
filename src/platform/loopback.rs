@@ -50,6 +50,12 @@ impl Drop for Handle {
 }
 
 fn process_exists(pid: u32) -> windows::core::Result<bool> {
+    visit_processes(|entry| entry.th32ProcessID == pid)
+}
+
+pub(super) fn visit_processes(
+    mut stop: impl FnMut(&PROCESSENTRY32W) -> bool,
+) -> windows::core::Result<bool> {
     // SAFETY: Requests a system-wide process snapshot; the PID parameter is unused.
     let snapshot = Handle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?);
     let mut entry = PROCESSENTRY32W {
@@ -60,7 +66,7 @@ fn process_exists(pid: u32) -> windows::core::Result<bool> {
     let mut step = unsafe { Process32FirstW(snapshot.0, &mut entry) };
     loop {
         match step {
-            Ok(()) if entry.th32ProcessID == pid => return Ok(true),
+            Ok(()) if stop(&entry) => return Ok(true),
             Ok(()) => {
                 // SAFETY: Same live snapshot and initialized entry used for enumeration.
                 step = unsafe { Process32NextW(snapshot.0, &mut entry) };
@@ -100,7 +106,15 @@ impl Trace {
     }
 }
 
-struct Apartment;
+pub(super) struct Apartment;
+impl Apartment {
+    pub(super) fn enter() -> windows::core::Result<Self> {
+        // SAFETY: The CLI owns this worker thread; Drop balances each successful initialization.
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }?;
+        Ok(Self)
+    }
+}
+
 impl Drop for Apartment {
     fn drop(&mut self) {
         // SAFETY: Created only after successful COM initialization on this thread.
@@ -239,9 +253,7 @@ pub(super) fn capture(
     mut consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<io::Result<&'static str>> {
     trace.stage("CoInitializeEx");
-    // SAFETY: The CLI owns this thread and balances COM initialization with Apartment.
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(io::Error::other)?;
-    let _apartment = Apartment;
+    let _apartment = Apartment::enter().map_err(io::Error::other)?;
     trace.stage("OpenProcess");
     // SAFETY: Opens a non-inheritable process handle with only SYNCHRONIZE access.
     let process = Handle(

@@ -4,6 +4,10 @@ mod audio;
 mod loopback;
 #[cfg(windows)]
 mod probe;
+#[cfg(windows)]
+mod render_sessions;
+#[cfg(any(windows, test))]
+mod signal;
 #[cfg(any(windows, test))]
 mod telemetry;
 

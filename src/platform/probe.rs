@@ -10,6 +10,8 @@ use super::{
     asr::{self, Language},
     audio::Pcm,
     loopback::{self, Clock, Packet, RATE},
+    render_sessions,
+    signal::Signal,
 };
 use crate::core::{Cue, Transcript};
 
@@ -31,6 +33,9 @@ pub(super) fn run(
     let mut telemetry = Telemetry::default();
     let mut frames = 0;
     let mut samples = 0u64;
+    let mut signal = std::env::var_os("MEETING_TRANSCRIBER_PROBE_DIAGNOSTICS")
+        .is_some_and(|value| value == "1")
+        .then(|| Signal::new(RATE));
     // Bind the consumer's timestamp to each packet without resetting resampler phase.
     let stamp = std::cell::Cell::new(None);
     let error = std::cell::RefCell::new(None);
@@ -48,6 +53,11 @@ pub(super) fn run(
     trace.stage("worker_setup");
     const QUEUE_PACKETS: usize = 128;
     let outcome = thread::scope(|scope| {
+        let _stop_monitor = signal.as_ref().map(|_| {
+            let (stop, stopped) = mpsc::channel();
+            scope.spawn(move || render_sessions::monitor(pid, stopped));
+            stop
+        });
         let (send, receive) = mpsc::sync_channel::<Packet>(QUEUE_PACKETS);
         let (recycle, free) = mpsc::sync_channel(QUEUE_PACKETS);
         let capture = scope.spawn(move || {
@@ -75,6 +85,9 @@ pub(super) fn run(
             }));
             frames += u64::from(packet.frames);
             if packet.data.is_empty() {
+                if let Some(signal) = &mut signal {
+                    signal.silence(packet.frames);
+                }
                 for _ in 0..packet.frames {
                     pcm.frame(0.0);
                 }
@@ -82,7 +95,11 @@ pub(super) fn run(
                 for frame in packet.data.as_chunks::<4>().0 {
                     let left = f32::from(i16::from_le_bytes([frame[0], frame[1]]));
                     let right = f32::from(i16::from_le_bytes([frame[2], frame[3]]));
-                    pcm.frame((left + right) / 65_536.0);
+                    let mono = (left + right) / 65_536.0;
+                    if let Some(signal) = &mut signal {
+                        signal.frame(mono);
+                    }
+                    pcm.frame(mono);
                 }
             }
             pcm.flush();
@@ -108,6 +125,9 @@ pub(super) fn run(
             telemetry.flush_final += 1;
         }
     });
+    if let Some(signal) = signal {
+        signal.finish();
+    }
     let audio_ms = samples * 1000 / u64::from(tinyasr::SAMPLE_RATE);
     telemetry.report(audio_ms);
     Ok((transcript.finish(audio_ms), outcome.map(|_| ())))
