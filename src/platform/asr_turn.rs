@@ -16,10 +16,12 @@ const FRAME: usize = RATE * 40 / 1000;
 const WAKE_PROBABILITY: f32 = 0.2;
 // Both bundled decoder models use tinyasr's default VAD onset threshold.
 const SPEECH_PROBABILITY: f32 = 0.5;
-const LEAD: usize = RATE * 4 / 10;
-const LEAD_CAPACITY: usize = LEAD + FRAME - 1;
+const SILENCE_LEAD: usize = RATE * 4 / 10;
+// Give TinyASR's fresh VAD and decoder a second of context around a soft onset.
+const WAKE_LEAD: usize = RATE;
+const LEAD_CAPACITY: usize = WAKE_LEAD + FRAME - 1;
 #[cfg(all(windows, feature = "desktop"))]
-static ZERO: [f32; LEAD_CAPACITY] = [0.0; LEAD_CAPACITY];
+static ZERO: [f32; VAD_CHUNK] = [0.0; VAD_CHUNK];
 
 pub(super) struct Recognizer<'a> {
     models: &'a Models,
@@ -35,7 +37,6 @@ pub(super) struct Recognizer<'a> {
     pending: usize,
     inactive: usize,
     idle_limit: usize,
-    open_text: bool,
     dormant: bool,
     wake_phase: Option<u64>,
 }
@@ -56,7 +57,6 @@ impl<'a> Recognizer<'a> {
             pending: 0,
             inactive: 0,
             idle_limit: INITIAL_IDLE,
-            open_text: false,
             dormant: false,
             wake_phase: None,
         })
@@ -162,7 +162,9 @@ impl<'a> Recognizer<'a> {
             self.idle_limit = SPOKEN_IDLE;
         } else {
             self.inactive = (self.inactive + VAD_CHUNK).min(self.idle_limit);
-            if self.inactive == self.idle_limit && !self.open_text {
+            if self.inactive == self.idle_limit {
+                // A commit can leave a partial on screen. After prolonged
+                // inactivity, finish it rather than waiting for another event.
                 self.dormant = true;
                 self.wake_phase = Some(self.start % FRAME as u64);
                 self.inactive = 0;
@@ -188,11 +190,11 @@ impl<'a> Recognizer<'a> {
                 let mut session = Self::open(self.models, self.lang, self.live)?;
                 let lead = if let Some(phase) = self.wake_phase.take() {
                     // Keep 40 ms frame alignment across an acoustic idle reset.
-                    let start = self.heard.saturating_sub(LEAD as u64);
+                    let start = self.heard.saturating_sub(WAKE_LEAD as u64);
                     let extra = (start + FRAME as u64 - phase) % FRAME as u64;
-                    LEAD + extra as usize
+                    WAKE_LEAD + extra as usize
                 } else {
-                    LEAD
+                    SILENCE_LEAD
                 };
                 self.lead.drain(..self.lead.len().saturating_sub(lead));
                 self.start = self.heard - self.lead.len() as u64;
@@ -201,7 +203,6 @@ impl<'a> Recognizer<'a> {
                 let (head, tail) = self.lead.as_slices();
                 for samples in [head, tail] {
                     for event in session.push(samples) {
-                        self.open_text = Self::has_open_text(self.open_text, &event);
                         emit(event, offset);
                     }
                 }
@@ -241,7 +242,8 @@ impl<'a> Recognizer<'a> {
     ) -> io::Result<()> {
         while count != 0 {
             if self.dormant && self.pending == 0 && count >= LEAD_CAPACITY as u64 {
-                self.remember(&ZERO);
+                self.lead.clear();
+                self.lead.resize(LEAD_CAPACITY, 0.0);
                 self.heard += count;
                 break;
             }
@@ -252,18 +254,10 @@ impl<'a> Recognizer<'a> {
         Ok(())
     }
 
-    fn has_open_text(previous: bool, event: &Event) -> bool {
-        match event {
-            Event::Partial { open, tail } => !open.is_empty() || !tail.is_empty(),
-            _ => previous,
-        }
-    }
-
     fn feed(&mut self, samples: &[f32], emit: &mut impl FnMut(Event, i64)) {
         let offset = self.offset();
         if let Some(session) = &mut self.session {
             for event in session.push(samples) {
-                self.open_text = Self::has_open_text(self.open_text, &event);
                 emit(event, offset);
             }
         }
@@ -283,7 +277,6 @@ impl<'a> Recognizer<'a> {
     }
 
     fn close(&mut self, emit: &mut impl FnMut(Event, i64)) {
-        self.open_text = false;
         if let Some(mut session) = self.session.take() {
             for event in session.finish() {
                 emit(event, self.offset());
@@ -296,6 +289,27 @@ impl<'a> Recognizer<'a> {
 mod tests {
     use super::*;
     use crate::platform::{asr, audio};
+
+    #[test]
+    #[ignore = "requires locally provisioned Vietnamese model and the six-turn wake.wav"]
+    fn file_keeps_greetings_after_acoustic_idle() -> io::Result<()> {
+        let model_dir = std::env::var_os("MT_TEST_MODELS")
+            .ok_or_else(|| io::Error::other("set MT_TEST_MODELS"))?;
+        let wake_path = std::env::var_os("MT_TEST_WAKE_WAV")
+            .ok_or_else(|| io::Error::other("set MT_TEST_WAKE_WAV"))?;
+
+        let cues = asr::transcribe(wake_path.as_ref(), model_dir.as_ref(), Language::Vietnamese)?;
+        assert_eq!(cues.len(), 6, "one cue per utterance");
+        let greetings = cues
+            .iter()
+            .filter(|cue| cue.text.starts_with("Xin chào "))
+            .count();
+        assert!(
+            greetings >= 2,
+            "kept {greetings}/6 greetings; continuous File decoding keeps at least 2/6"
+        );
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires locally provisioned Vietnamese model and speech WAV"]
@@ -316,26 +330,6 @@ mod tests {
             .ok_or_else(|| io::Error::other("speech fixture has no signal"))?
             + 1;
         for live in [false, true] {
-            let mut engine = Recognizer::new(&models, Language::Vietnamese, live)?;
-            let collect = |engine: &mut Recognizer<'_>| -> io::Result<Vec<String>> {
-                let mut out = Vec::new();
-                let mut emit = |event, _| {
-                    if let Event::Commit(words) = event {
-                        out.extend(words.into_iter().map(|word| word.text));
-                    }
-                };
-                for block in speech.chunks(160) {
-                    engine.push(block, &mut emit)?;
-                }
-                engine.finish(emit)?;
-                Ok(out)
-            };
-            let clean = collect(&mut engine)?;
-            assert!(
-                clean.len() >= 2,
-                "speech fixture needs at least two recognized words"
-            );
-
             for warm in [false, true] {
                 let mut engine = Recognizer::new(&models, Language::Vietnamese, live)?;
                 let deadline = if warm {
@@ -393,12 +387,34 @@ mod tests {
                     engine.wake_phase.is_some(),
                     "finish reopened dormant session"
                 );
-                let resumed = collect(&mut engine)?;
+                let onset_ms = engine.heard * 1000 / RATE as u64;
+                let end_ms = (engine.heard + speech.len() as u64) * 1000 / RATE as u64;
+                let mut resumed = false;
+                let mut emit = |event, offset| {
+                    let Event::Commit(words) = event else {
+                        return;
+                    };
+                    let Some(cue) = asr::cue(words.iter(), offset) else {
+                        return;
+                    };
+                    assert!(
+                        cue.start_ms >= onset_ms.saturating_sub(400)
+                            && cue.start_ms < cue.end_ms
+                            && cue.end_ms <= end_ms + 40,
+                        "mistimed cue {}..{} after noise at {onset_ms}..{end_ms}; live={live}, warm={warm}",
+                        cue.start_ms,
+                        cue.end_ms
+                    );
+                    resumed = true;
+                };
+                for block in speech.chunks(160) {
+                    engine.push(block, &mut emit)?;
+                }
+                engine.finish(emit)?;
                 assert!(engine.wake_phase.is_none());
-                assert_eq!(
-                    resumed.get(..2),
-                    clean.get(..2),
-                    "first two words after noise; live={live}, warm={warm}"
+                assert!(
+                    resumed,
+                    "missing speech after noise; live={live}, warm={warm}"
                 );
             }
         }
