@@ -66,11 +66,22 @@ Remove-Item Env:MEETING_TRANSCRIBER_PROBE_DIAGNOSTICS
 
 Watch live stderr in a second console with `Get-Content .\probe-teams-vi.log -Wait` once the file appears (then use the EN log for the second run). Use fresh output directories. Do not run both probes at once. This compares repeated speech, not identical PCM. No waveform is written; TXT/SRT may contain recognized test speech and should stay local.
 
-- `render_snapshot_ms` is monitor-relative. Every ~2 s, rows list active render endpoint ID, PID and `scope`; `unknown` covers ambiguous multiprocess/system sessions and snapshot races. This is a point-in-time advisory view, not proof a session belongs to the call or contributes samples. Review `errors`/`render_monitor_error`; a failed scan is not absence of render.
+- `render_snapshot_ms` is monitor-relative. About four times per second, rows list each active session's endpoint ID, snapshot-local `session_index`, PID, `scope` and normalized `meter_peak`. `unknown` covers ambiguous multiprocess/system sessions and snapshot races. `meter_error` means no reading, not zero. The meter is sampled, so use sustained, repeated speech rather than a single short burst.
 - `signal_start_ms` is captured-audio-relative. `rms_fs` and `peak_fs` are normalized mono PCM levels before resampling/ASR, in 1 s windows plus any trailing partial window. Quiet means peak ≤ 0.001 (−60 dBFS); `signal_quiet_frames` counts frames in quiet windows. Zero total frames means no packets, not measured silence. A decoy-only window should be quiet.
 - During remote speech, active sessions only outside the tree plus quiet signal suggest checking the selected root. Active target-tree sessions plus quiet signal point to routing/capture or mute/downmix, not ASR. Clear signal following the remote script but no matching-language text points to ASR/model or input quality. If results conflict, compare with the PowerShell control; do not infer a root cause from active-session presence alone.
 - Treat diagnostic timing as instrumentation, not baseline latency; unset the flag for latency measurement.
-## Measure latency and backlog
++
++### Teams playback is audible but root capture is quiet
++
++In the same personal call or Teams test call, keep the endpoint unchanged and run a short diagnostic probe against the Teams root. Alternate quiet and at least 5 s of audible synthetic remote speech or Teams test-call playback; log when playback was actually heard. With echo playback, distinguish the microphone recording phase from the later playback phase. Do not play the local decoy during this comparison.
++
++Use the `pid` whose session meter repeatedly rises during audible playback and falls during quiet. While still in the call, confirm the PID still exists and probe that PID directly with the same diagnostic flag, language and playback pattern (use a fresh output directory and log). Select only a verified Teams process; skip `pid=0` and treat `scope=unknown` as ambiguous. If several verified Teams PIDs track playback, probe them one at a time.
++
++- An active session whose meter stays flat has not shown render signal. If no verified Teams meter tracks playback, check all endpoint rows and scan errors; do not conclude Teams was silent when playback was heard.
++- A metered descendant with matching direct-probe PCM, but quiet root PCM in the repeated pattern, narrows the issue to the root selection or process-tree capture. A metered PID outside the tree with matching direct-probe PCM points to the wrong root.
++- A meter that follows playback while both root and direct-probe PCM stay quiet shows a mismatch between session activity and captured mono PCM; it does not by itself identify routing, multiprocess attribution or downmix as the cause. Do not investigate ASR before confirming PCM signal.
++
++## Measure latency and backlog
 
 Use separated speech bursts (leave ≥3 s quiet after each), at least 20 per language where practicable. Save only timing diagnostics if reporting results. `first_partial_n` / `first_partial_p95_ms` measure model-estimated first word onset to first nonempty partial; `natural_final_n` / `natural_final_p95_ms` measure model-estimated last word end to a spontaneous commit. Timing includes capture, queue and inference; boundaries use the captured audio clock (WASAPI QPC) and TinyASR word estimates, not a human stopwatch or remote send time. Report count and nearest-rank p95 together for both metrics; `None` means no usable sample. Report forced final count separately (stop/source loss flush, excluded from p95), missing-clock chunks and negative-delay samples. If independent timing matters, compare recognized boundaries against known speech on/off markers in the original fixture; do not treat these estimates as exact acoustic boundaries.
 

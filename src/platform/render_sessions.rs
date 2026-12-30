@@ -4,7 +4,7 @@ use windows::{
     core::{Interface, Result},
     Win32::{
         Foundation::S_OK,
-        Media::Audio::*,
+        Media::Audio::{Endpoints::IAudioMeterInformation, *},
         System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL},
     },
 };
@@ -24,7 +24,7 @@ pub(super) fn monitor(root: u32, stop: Receiver<()>) {
                 Ok(()) => {}
                 Err(error) => eprintln!("render_snapshot_ms={ms} error={:?}", error.code()),
             }
-            if stop.recv_timeout(Duration::from_secs(2))
+            if stop.recv_timeout(Duration::from_millis(250))
                 != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             {
                 return Ok(());
@@ -95,18 +95,33 @@ fn scan_endpoint(
                 return Ok(());
             }
             *active += 1;
-            let session: IAudioSessionControl2 = session.cast()?;
+            let control: IAudioSessionControl2 = session.cast()?;
             let mut pid = 0;
             // SAFETY: The live interface and writable PID are valid. Preserve success HRESULTs:
             // a non-S_OK success can report only the originating PID of a multi-process session.
-            let status = unsafe { (session.vtable().GetProcessId)(session.as_raw(), &mut pid) };
+            let status = unsafe { (control.vtable().GetProcessId)(control.as_raw(), &mut pid) };
             status.ok()?;
             let scope = if status != S_OK || pid == 0 {
                 "unknown"
             } else {
                 membership(parents, root, pid)
             };
-            eprintln!("render_snapshot_ms={ms} endpoint={name:?} pid={pid} scope={scope}");
+            let peak = session.cast::<IAudioMeterInformation>().and_then(|meter| {
+                // SAFETY: The session meter is live on this COM thread.
+                unsafe { meter.GetPeakValue() }
+            });
+            match peak {
+                Ok(peak) => eprintln!(
+                    "render_snapshot_ms={ms} endpoint={name:?} session_index={index} pid={pid} scope={scope} meter_peak={peak:.6}"
+                ),
+                Err(error) => {
+                    *errors += 1;
+                    eprintln!(
+                        "render_snapshot_ms={ms} endpoint={name:?} session_index={index} pid={pid} scope={scope} meter_error={:?}",
+                        error.code()
+                    );
+                }
+            }
             Ok(())
         })();
         if let Err(error) = result {
