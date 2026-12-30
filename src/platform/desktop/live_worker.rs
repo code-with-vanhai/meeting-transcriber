@@ -14,7 +14,7 @@ use tinyasr::Event as AsrEvent;
 use super::{load, Event, LiveUpdates};
 use crate::{
     core::{
-        live_delivery::{drain_tail, Update},
+        live_delivery::{capture_result, drain_tail, stop_microphone, Update},
         live_time::{AudioBudget, Timeline},
         Cue,
     },
@@ -108,7 +108,7 @@ impl<'scope> Channel<'scope> {
         feed: &mut Feed<'_>,
         deadline: Instant,
         closing: &AtomicBool,
-    ) -> io::Result<()> {
+    ) -> (io::Result<()>, bool) {
         let capture = self
             .handle
             .join()
@@ -117,20 +117,12 @@ impl<'scope> Channel<'scope> {
         let packets = self.inbox.try_iter().inspect(|packet| {
             self.queued.release(packet.samples.len() as u64);
         });
-        let (result, dropped) = drain_tail(
+        drain_tail(
             packets,
             capture,
             || !closing.load(Relaxed) && Instant::now() < deadline,
             |packet| feed.packet(packet),
-        );
-        if dropped {
-            let notice = "Một phần âm thanh chưa được chép khi dừng.";
-            return Err(io::Error::other(match result {
-                Ok(()) => notice.to_owned(),
-                Err(error) => format!("{error} {notice}"),
-            }));
-        }
-        result
+        )
     }
 }
 
@@ -377,10 +369,24 @@ fn recognize(
                     break Ok(());
                 }
             }
-            let mut mic_closed = false;
+            if let Some(feed) = mic_feed.as_mut() {
+                let mic_off = || mic.is_some_and(|stop| stop.load(Relaxed));
+                // Stop taking the normal mic batch as soon as Mic Off is requested.
+                // Its remaining queue gets the same bounded drain as normal Stop.
+                let skipped = stop_microphone(
+                    &mut microphone,
+                    mic_off(),
+                    feed,
+                    |channel, feed| {
+                        channel.finish(feed, Instant::now() + STOP_GRACE, &updates.closing)
+                    },
+                    Feed::flush,
+                );
+                feed.gaps += u64::from(skipped);
+            }
             if let Some((channel, feed)) = microphone.as_ref().zip(mic_feed.as_mut()) {
                 for _ in 0..MIC_BATCH {
-                    if stop.load(Relaxed) {
+                    if stop.load(Relaxed) || mic.is_some_and(|stop| stop.load(Relaxed)) {
                         break;
                     }
                     match channel.inbox.try_recv() {
@@ -393,20 +399,13 @@ fn recognize(
                             break;
                         }
                         Err(TryRecvError::Disconnected) => {
-                            mic_closed = true;
+                            if !mic.is_some_and(|stop| stop.load(Relaxed)) {
+                                ended = true;
+                                return Ok(());
+                            }
                             break;
                         }
                     }
-                }
-            }
-            if mic_closed {
-                if !mic.is_some_and(|stop| stop.load(Relaxed)) {
-                    ended = true;
-                    break Ok(());
-                }
-                if let Some((channel, feed)) = microphone.take().zip(mic_feed.as_mut()) {
-                    channel.finish(feed, Instant::now() + STOP_GRACE, &updates.closing)?;
-                    feed.flush()?;
                 }
             }
             let elapsed = started.elapsed().as_millis() as u64;
@@ -434,10 +433,11 @@ fn recognize(
             } else {
                 Duration::ZERO
             };
-        let speaker_result = speaker.finish(&mut speaker_feed, deadline, &updates.closing);
-        let mic_result = match microphone.zip(mic_feed.as_mut()) {
+        let (speaker_result, speaker_skipped) =
+            speaker.finish(&mut speaker_feed, deadline, &updates.closing);
+        let (mic_result, mic_skipped) = match microphone.zip(mic_feed.as_mut()) {
             Some((channel, feed)) => channel.finish(feed, deadline, &updates.closing),
-            None => Ok(()),
+            None => (Ok(()), false),
         };
         let flush = if user_stopped && !updates.closing.load(Relaxed) {
             let speaker_final = speaker_feed.flush();
@@ -455,11 +455,10 @@ fn recognize(
             Ok(())
         };
         cues.extend(take_ready(&mut speaker_feed, mic_feed.as_mut()));
-        let result = [run, speaker_result, mic_result, flush]
-            .into_iter()
-            .filter_map(Result::err)
-            .reduce(|first, next| io::Error::other(format!("{first} {next}")))
-            .map_or(Ok(()), Err);
+        let result = capture_result(
+            [run, speaker_result, mic_result, flush],
+            speaker_skipped || mic_skipped,
+        );
         (result, user_stopped)
     });
     Ok((cues, result.0, result.1))

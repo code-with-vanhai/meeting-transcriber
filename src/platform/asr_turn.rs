@@ -14,6 +14,8 @@ const SPOKEN_IDLE: usize = RATE * 20;
 const FRAME: usize = RATE * 40 / 1000;
 // A conservative wake threshold: the decoder still decides whether to emit text.
 const WAKE_PROBABILITY: f32 = 0.2;
+// Both bundled decoder models use tinyasr's default VAD onset threshold.
+const SPEECH_PROBABILITY: f32 = 0.5;
 const LEAD: usize = RATE * 4 / 10;
 const LEAD_CAPACITY: usize = LEAD + FRAME - 1;
 #[cfg(all(windows, feature = "desktop"))]
@@ -33,6 +35,7 @@ pub(super) struct Recognizer<'a> {
     pending: usize,
     inactive: usize,
     idle_limit: usize,
+    open_text: bool,
     dormant: bool,
     wake_phase: Option<u64>,
 }
@@ -53,6 +56,7 @@ impl<'a> Recognizer<'a> {
             pending: 0,
             inactive: 0,
             idle_limit: INITIAL_IDLE,
+            open_text: false,
             dormant: false,
             wake_phase: None,
         })
@@ -126,26 +130,44 @@ impl<'a> Recognizer<'a> {
     }
 
     fn block(&mut self, block: &[f32], emit: &mut impl FnMut(Event, i64)) -> io::Result<()> {
-        let voiced = self.models.idle_vad.chunk(&mut self.vad, block) >= WAKE_PROBABILITY;
-        if voiced {
-            self.inactive = 0;
-            // Preserve decoder context across pauses within a conversation.
-            self.idle_limit = SPOKEN_IDLE;
+        let probability = self.models.idle_vad.chunk(&mut self.vad, block);
+        self.scored_block(block, probability, emit)
+    }
+
+    fn scored_block(
+        &mut self,
+        block: &[f32],
+        probability: f32,
+        emit: &mut impl FnMut(Event, i64),
+    ) -> io::Result<()> {
+        if self.dormant {
+            if probability < WAKE_PROBABILITY {
+                self.remember(block);
+                self.heard += VAD_CHUNK as u64;
+                return Ok(());
+            }
             self.dormant = false;
         }
-        if self.dormant {
-            self.remember(block);
-            self.heard += VAD_CHUNK as u64;
+        let mut text = false;
+        self.decode(block, &mut |event, offset| {
+            text |= match &event {
+                Event::Partial { open, tail } => !open.is_empty() || !tail.is_empty(),
+                Event::Commit(words) => !words.is_empty(),
+                _ => false,
+            };
+            emit(event, offset);
+        })?;
+        if probability > SPEECH_PROBABILITY || text {
+            self.inactive = 0;
+            self.idle_limit = SPOKEN_IDLE;
         } else {
-            self.decode(block, emit)?;
-            if !voiced {
-                self.inactive += VAD_CHUNK;
-                if self.inactive >= self.idle_limit {
-                    self.dormant = true;
-                    self.wake_phase = Some(self.start % FRAME as u64);
-                    self.idle_limit = INITIAL_IDLE;
-                    self.close(emit);
-                }
+            self.inactive = (self.inactive + VAD_CHUNK).min(self.idle_limit);
+            if self.inactive == self.idle_limit && !self.open_text {
+                self.dormant = true;
+                self.wake_phase = Some(self.start % FRAME as u64);
+                self.inactive = 0;
+                self.idle_limit = INITIAL_IDLE;
+                self.close(emit);
             }
         }
         Ok(())
@@ -179,6 +201,7 @@ impl<'a> Recognizer<'a> {
                 let (head, tail) = self.lead.as_slices();
                 for samples in [head, tail] {
                     for event in session.push(samples) {
+                        self.open_text = Self::has_open_text(self.open_text, &event);
                         emit(event, offset);
                     }
                 }
@@ -229,10 +252,18 @@ impl<'a> Recognizer<'a> {
         Ok(())
     }
 
+    fn has_open_text(previous: bool, event: &Event) -> bool {
+        match event {
+            Event::Partial { open, tail } => !open.is_empty() || !tail.is_empty(),
+            _ => previous,
+        }
+    }
+
     fn feed(&mut self, samples: &[f32], emit: &mut impl FnMut(Event, i64)) {
         let offset = self.offset();
         if let Some(session) = &mut self.session {
             for event in session.push(samples) {
+                self.open_text = Self::has_open_text(self.open_text, &event);
                 emit(event, offset);
             }
         }
@@ -243,13 +274,16 @@ impl<'a> Recognizer<'a> {
             let pending = std::mem::take(&mut self.pending);
             let block = self.buffered;
             // At EOF there may be less than a VAD block after the last pause.
-            self.decode(&block[..pending], &mut emit)?;
+            if !self.dormant {
+                self.decode(&block[..pending], &mut emit)?;
+            }
         }
         self.close(&mut emit);
         Ok(())
     }
 
     fn close(&mut self, emit: &mut impl FnMut(Event, i64)) {
+        self.open_text = false;
         if let Some(mut session) = self.session.take() {
             for event in session.finish() {
                 emit(event, self.offset());
@@ -316,18 +350,49 @@ mod tests {
                 };
                 let mut seed = 1_u32;
                 let mut noise = [0.; VAD_CHUNK];
+                let mut dormant_during_spikes = false;
                 for i in 0..(RATE * 120 / VAD_CHUNK) {
                     for sample in &mut noise {
                         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                         *sample = ((seed as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.00173;
                     }
-                    engine.push(&noise, |_, _| {})?;
-                    if i >= RATE * deadline / VAD_CHUNK {
+                    // Weak spikes recur before either idle deadline, but never
+                    // qualify as decoder speech. Leave a quiet period at the end.
+                    let probability = if i < RATE * 90 / VAD_CHUNK && i % 94 == 0 {
+                        0.3
+                    } else {
+                        engine.models.idle_vad.chunk(&mut engine.vad, &noise)
+                    };
+                    engine.scored_block(&noise, probability, &mut |_, _| {})?;
+                    if i < RATE * 90 / VAD_CHUNK && engine.dormant {
+                        dormant_during_spikes = true;
+                    }
+                    if i >= RATE * (90 + deadline) / VAD_CHUNK {
                         assert!(engine.session.is_none(), "decoder reopened on room noise");
                         assert_eq!(engine.lead.len(), LEAD_CAPACITY);
                     }
+                    if engine.session.is_some() {
+                        // A delayed final from the preceding utterance can renew
+                        // the long deadline after the noise has already started.
+                        let limit = if warm {
+                            SPOKEN_IDLE + spoken_end + RATE * 8
+                        } else {
+                            INITIAL_IDLE
+                        };
+                        assert!(
+                            engine.heard - engine.start <= (limit + LEAD_CAPACITY + VAD_CHUNK) as u64,
+                            "weak spikes kept decoder buffer alive: live={live}, warm={warm}, i={i}"
+                        );
+                    }
                 }
+                assert!(dormant_during_spikes, "weak spikes prevented dormancy");
                 assert!(engine.wake_phase.is_some());
+                engine.push(&noise[..VAD_CHUNK - 1], |_, _| {})?;
+                engine.finish(|_, _| panic!("unexpected output from dormant tail"))?;
+                assert!(
+                    engine.wake_phase.is_some(),
+                    "finish reopened dormant session"
+                );
                 let resumed = collect(&mut engine)?;
                 assert!(engine.wake_phase.is_none());
                 assert_eq!(

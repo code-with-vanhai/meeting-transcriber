@@ -1,3 +1,5 @@
+#[cfg(any(test, all(windows, feature = "desktop")))]
+use std::io;
 use std::sync::Mutex;
 
 use super::Cue;
@@ -48,6 +50,50 @@ pub(crate) fn drain_tail<T, E>(
     (result, dropped)
 }
 
+#[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) fn stop_microphone<T, F>(
+    microphone: &mut Option<T>,
+    requested: bool,
+    feed: &mut F,
+    finish: impl FnOnce(T, &mut F) -> (io::Result<()>, bool),
+    flush: impl FnOnce(&mut F) -> io::Result<()>,
+) -> bool {
+    if !requested {
+        return false;
+    }
+    let Some(channel) = microphone.take() else {
+        return false;
+    };
+    let (capture, skipped) = finish(channel, feed);
+    let decoded = flush(feed);
+    skipped || capture.is_err() || decoded.is_err()
+}
+
+#[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) fn capture_result(
+    results: impl IntoIterator<Item = io::Result<()>>,
+    skipped: bool,
+) -> io::Result<()> {
+    let mut errors = results.into_iter().filter_map(Result::err);
+    let first = errors.next();
+    let next = errors.next();
+    if !skipped && next.is_none() {
+        return first.map_or(Ok(()), Err);
+    }
+    let kind = first.as_ref().map_or(io::ErrorKind::Other, io::Error::kind);
+    let mut notices = Vec::new();
+    for error in first.into_iter().chain(next).chain(errors) {
+        let text = error.to_string();
+        if !notices.contains(&text) {
+            notices.push(text);
+        }
+    }
+    if skipped {
+        notices.push("Một phần âm thanh chưa được chép khi dừng.".into());
+    }
+    Err(io::Error::new(kind, notices.join(" ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +132,64 @@ mod tests {
         assert!(next.partial.is_none());
         assert_eq!(next.finals[0].start_ms, 101);
         assert_eq!(next.gaps, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn mic_off_skips_expired_tail_without_stopping_speaker() {
+        let mut mic = Some(1..=4);
+        let mut speaker = Vec::new();
+        let mut mic_committed = Vec::new();
+        for packet in 1..=3 {
+            speaker.push(packet);
+            let mut elapsed_ms = 0;
+            let warned = stop_microphone(
+                &mut mic,
+                packet >= 2,
+                &mut mic_committed,
+                |backlog, committed| {
+                    drain_tail(
+                        backlog,
+                        Ok(()),
+                        || {
+                            elapsed_ms += 400;
+                            elapsed_ms < 750
+                        },
+                        |packet| {
+                            committed.push(packet);
+                            Ok(())
+                        },
+                    )
+                },
+                |committed| {
+                    committed.push(0);
+                    Ok(())
+                },
+            );
+            assert_eq!(warned, packet == 2);
+        }
+        assert_eq!(speaker, [1, 2, 3]);
+        assert_eq!(mic_committed, [1, 0]);
+        assert!(mic.is_none());
+    }
+
+    #[test]
+    fn missing_device_keeps_error_kind_and_skipped_audio_is_reported_once() -> io::Result<()> {
+        let error = capture_result(
+            [
+                Err(io::Error::new(io::ErrorKind::NotFound, "speaker")),
+                Err(io::Error::other("capture")),
+                Err(io::Error::other("capture")),
+            ],
+            true,
+        )
+        .err()
+        .ok_or_else(|| io::Error::other("expected capture failure"))?;
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            "speaker capture Một phần âm thanh chưa được chép khi dừng."
+        );
         Ok(())
     }
 

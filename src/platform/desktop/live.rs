@@ -178,7 +178,9 @@ impl Ui {
             })
         };
         if running && self.live.gaps != 0 {
-            banner.text.push_str(" · ! Thu âm có đoạn gián đoạn.");
+            banner
+                .text
+                .push_str(" · ! Thu âm gián đoạn; có thể thiếu một phần lời chép.");
         }
         self.apply_banner(banner);
     }
