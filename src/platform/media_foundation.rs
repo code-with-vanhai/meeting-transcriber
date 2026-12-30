@@ -27,6 +27,15 @@ impl Drop for MediaFoundation {
 }
 
 pub(super) fn decode(input: &Path, consume: &mut dyn FnMut(&[f32])) -> io::Result<()> {
+    decode_controlled(input, consume, || false, None::<fn(Option<u64>)>)
+}
+
+pub(in crate::platform) fn decode_controlled(
+    input: &Path,
+    consume: &mut dyn FnMut(&[f32]),
+    stopped: impl Fn() -> bool,
+    duration: Option<impl FnOnce(Option<u64>)>,
+) -> io::Result<()> {
     let extension = input
         .extension()
         .and_then(|ext| ext.to_str())
@@ -37,10 +46,16 @@ pub(super) fn decode(input: &Path, consume: &mut dyn FnMut(&[f32])) -> io::Resul
     }
     let path = std::path::absolute(input)?;
     let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    decode_local(&path, wav, consume)
+    decode_local(&path, wav, consume, stopped, duration)
 }
 
-fn decode_local(path: &[u16], wav: bool, consume: &mut dyn FnMut(&[f32])) -> io::Result<()> {
+fn decode_local(
+    path: &[u16],
+    wav: bool,
+    consume: &mut dyn FnMut(&[f32]),
+    stopped: impl Fn() -> bool,
+    duration: Option<impl FnOnce(Option<u64>)>,
+) -> io::Result<()> {
     let mf = |error: windows::core::Error| io::Error::other(format!("Media Foundation: {error}"));
     // SAFETY: CLI owns this thread; the guard balances even the S_FALSE success case.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(mf)?;
@@ -53,6 +68,30 @@ fn decode_local(path: &[u16], wav: bool, consume: &mut dyn FnMut(&[f32])) -> io:
     let reader =
         unsafe { MFCreateSourceReaderFromURL(PCWSTR(path.as_ptr()), None::<&IMFAttributes>) }
             .map_err(mf)?;
+    if let Some(duration) = duration {
+        // SAFETY: the reader is live and the duration key has static storage.
+        duration(
+            unsafe {
+                reader.GetPresentationAttribute(
+                    MF_SOURCE_READER_MEDIASOURCE.0 as u32,
+                    &MF_PD_DURATION,
+                )
+            }
+            .ok()
+            .and_then(|value| {
+                // SAFETY: conversion borrows the initialized variant; clear releases its owned contents.
+                unsafe {
+                    use windows::Win32::System::Com::StructuredStorage::{
+                        PropVariantClear, PropVariantToUInt64,
+                    };
+                    let mut value = value;
+                    let ms = PropVariantToUInt64(&value).ok().map(|ticks| ticks / 10_000);
+                    let _ = PropVariantClear(&mut value);
+                    ms.filter(|&ms| ms != 0)
+                }
+            }),
+        );
+    }
     // SAFETY: all-streams and first-audio indexes are documented reader selectors.
     let native = unsafe {
         reader
@@ -83,7 +122,7 @@ fn decode_local(path: &[u16], wav: bool, consume: &mut dyn FnMut(&[f32])) -> io:
         .map_err(|error| io::Error::new(error.kind(), format!("initial PCM type: {error}")))?;
     let mut pcm = Pcm::new(format.rate, consume)?;
     let mut frames = 0_u64;
-    loop {
+    while !stopped() {
         let (mut flags, mut timestamp, mut sample) = (0, 0, None);
         // SAFETY: synchronous reader and writable out parameters with the required types.
         unsafe {
@@ -173,7 +212,10 @@ fn decode_local(path: &[u16], wav: bool, consume: &mut dyn FnMut(&[f32])) -> io:
                             "audio timeline has a gap greater than 60 seconds",
                         ));
                     }
-                    for _ in frames..at {
+                    for (index, _) in (frames..at).enumerate() {
+                        if index % 1024 == 0 && stopped() {
+                            return Ok(());
+                        }
                         pcm.frame(0.0);
                     }
                     frames = at;
@@ -188,7 +230,14 @@ fn decode_local(path: &[u16], wav: bool, consume: &mut dyn FnMut(&[f32])) -> io:
                 } else {
                     skip.min(u64::from(len / alignment)) as usize
                 };
-                for frame in bytes.chunks_exact(alignment as usize).skip(skip) {
+                for (index, frame) in bytes
+                    .chunks_exact(alignment as usize)
+                    .skip(skip)
+                    .enumerate()
+                {
+                    if index % 1024 == 0 && stopped() {
+                        return Ok(());
+                    }
                     let sum: f32 = frame
                         .chunks_exact(width)
                         .map(|value| sample_value(value) as f32)
@@ -203,7 +252,9 @@ fn decode_local(path: &[u16], wav: bool, consume: &mut dyn FnMut(&[f32])) -> io:
             break;
         }
     }
-    pcm.flush();
+    if !stopped() {
+        pcm.flush();
+    }
     Ok(())
 }
 

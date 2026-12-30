@@ -2,7 +2,7 @@ use std::{io, path::Path};
 
 #[cfg(windows)]
 #[path = "media_foundation.rs"]
-mod decoder;
+pub(super) mod decoder;
 #[cfg(not(windows))]
 #[path = "wav.rs"]
 mod decoder;

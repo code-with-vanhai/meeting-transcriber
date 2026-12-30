@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod export;
+#[cfg(all(windows, feature = "desktop"))]
+pub(crate) use export::{clock, desktop_srt, desktop_text};
 pub(crate) use export::{srt, txt};
 
 pub(crate) struct Cue {
@@ -28,6 +30,11 @@ impl Transcript {
         if cue.end_ms > cue.start_ms && !cue.text.is_empty() {
             self.final_cues.push(cue);
         }
+    }
+
+    #[cfg(all(windows, feature = "desktop"))]
+    pub fn finals(&self) -> &[Cue] {
+        &self.final_cues
     }
 
     pub fn finish(self, duration_ms: u64) -> Vec<Cue> {

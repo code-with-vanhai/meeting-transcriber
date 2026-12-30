@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, feature = "desktop"), windows_subsystem = "windows")]
+
 mod core;
 mod platform;
 

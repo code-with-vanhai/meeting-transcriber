@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
+[features]
+desktop = []
+
 [dependencies]
 tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
 
@@ -16,6 +19,10 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Com_StructuredStorage", "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Performance", "Win32_System_Threading", "Win32_System_Variant",
+    "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_LibraryLoader",
+    "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices",
+    "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.62.2"
 

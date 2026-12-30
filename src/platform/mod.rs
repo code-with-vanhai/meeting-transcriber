@@ -1,5 +1,7 @@
 mod asr;
 mod audio;
+#[cfg(all(windows, feature = "desktop"))]
+mod desktop;
 #[cfg(windows)]
 mod loopback;
 #[cfg(windows)]
@@ -19,6 +21,14 @@ use asr::Language;
 const USAGE: &str = "Usage: meeting-transcriber INPUT OUTPUT_DIR --models MODEL_DIR [--lang vi|en]\n       meeting-transcriber probe PID SECONDS OUTPUT_DIR --models MODEL_DIR [--lang vi|en]\nOUTPUT_DIR must not exist. Windows: WAV or MP4/AAC and process loopback probe; other platforms: PCM WAV.\n";
 
 pub(crate) fn run() -> io::Result<()> {
+    #[cfg(all(windows, feature = "desktop"))]
+    return desktop::run();
+    #[cfg(not(all(windows, feature = "desktop")))]
+    run_cli()
+}
+
+#[allow(dead_code)]
+fn run_cli() -> io::Result<()> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
     let mut args = env::args_os().skip(1);
     let input = args.next().ok_or_else(invalid)?;

@@ -17,7 +17,7 @@ pub(super) enum Language {
 }
 
 impl Language {
-    fn model(self) -> &'static str {
+    pub(super) fn model(self) -> &'static str {
         match self {
             Self::Vietnamese => "vi.tzf",
             Self::English => "en-ru-uk.tzf",

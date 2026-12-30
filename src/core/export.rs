@@ -27,24 +27,93 @@ pub(crate) fn txt(cues: &[Cue]) -> String {
 }
 
 pub(crate) fn srt(cues: &[Cue]) -> String {
+    srt_with(cues, |output, text| output.push_str(text))
+}
+
+fn srt_with(cues: &[Cue], mut append_text: impl FnMut(&mut String, &str)) -> String {
     let mut output = String::new();
     for (index, cue) in cues.iter().enumerate() {
         let _ = write!(
             output,
-            "{}\n{} --> {}\n{}\n\n",
+            "{}\n{} --> {}\n",
             index + 1,
             timestamp(cue.start_ms, ','),
             timestamp(cue.end_ms, ','),
-            cue.text
         );
+        append_text(&mut output, &cue.text);
+        output.push_str("\n\n");
     }
     output
+}
+
+#[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) fn clock(ms: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60
+    )
+}
+
+#[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) fn desktop_text(cues: &[Cue], bom: bool) -> String {
+    let mut output = String::new();
+    if bom {
+        output.push('\u{feff}');
+    }
+    for cue in cues {
+        let _ = write!(output, "[{}] {}\r\n", clock(cue.start_ms), cue.text);
+    }
+    output
+}
+
+#[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) fn desktop_srt(cues: &[Cue]) -> String {
+    srt_with(cues, |output, text| {
+        let count = text.chars().count();
+        let split = (count > 42)
+            .then(|| {
+                text.char_indices()
+                    .enumerate()
+                    .filter(|&(_, (_, c))| c.is_whitespace())
+                    .min_by_key(|&(i, _)| i.abs_diff(count / 2))
+                    .map(|(_, (byte, _))| byte)
+            })
+            .flatten();
+        if let Some(byte) = split {
+            output.push_str(text[..byte].trim_end());
+            output.push('\n');
+            output.push_str(text[byte..].trim_start());
+        } else {
+            output.push_str(text);
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::Transcript;
+
+    #[test]
+    fn desktop_text_bom_and_subtitle_wrap_preserve_vietnamese_and_audio_bounds() {
+        let cues = [Cue {
+            start_ms: 3123,
+            end_ms: 4689,
+            text: "Xin chào các bạn. Đây là ví dụ chép lời bằng tiếng Việt.".into(),
+        }];
+        let plain = "[00:00:03] Xin chào các bạn. Đây là ví dụ chép lời bằng tiếng Việt.\r\n";
+        assert_eq!(desktop_text(&cues, false), plain);
+        assert_eq!(
+            desktop_text(&cues, true)
+                .as_bytes()
+                .strip_prefix(b"\xef\xbb\xbf"),
+            Some(plain.as_bytes())
+        );
+        assert_eq!(desktop_srt(&cues),
+            "1\n00:00:03,123 --> 00:00:04,689\nXin chào các bạn. Đây là ví\ndụ chép lời bằng tiếng Việt.\n\n");
+    }
 
     #[test]
     fn export_drops_partial_and_clamps_overlapping_cues_to_audio() {

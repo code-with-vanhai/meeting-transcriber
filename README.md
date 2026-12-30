@@ -26,6 +26,21 @@ cargo build --locked --release
 
 The output directory must be new. It contains `transcript.txt` and `transcript.srt`; both are empty when there is no recognized speech. Stderr reports model loading and inference separately, excluding file decode and export from inference time. The Windows executable (`.exe`) uses Media Foundation for integer PCM WAV and the first audio track of MP4/AAC. It rejects timestamp gaps greater than 60 seconds. Other platforms accept integer PCM WAV only. Input PCM is mixed to mono and resampled to 16 kHz in bounded audio buffers.
 
+## Windows desktop: file transcription
+
+Run `MeetingTranscriber-Desktop.exe` from the Windows package, or build with
+`cargo build --locked --release --features desktop` on Windows. For a GNU
+cross-build, target `x86_64-pc-windows-gnu` with MinGW installed (override
+`WINDRES` if the resource compiler uses another name). The default build remains
+the CLI and process-loopback probe.
+
+Place the required decompressed files in `models` next to the EXE. The app
+never downloads them. Open or drop a PCM WAV or MP4/AAC, choose Vietnamese or
+English, and select **Chép lời**. **Esc** requests a stop; model loading or
+the current inference/decoder operation must finish before stopping. Committed
+text remains available. Copy or save TXT (UTF-8 with BOM) or SRT. The app does
+not record live audio.
+
 ## Windows process-loopback probe
 
 ```powershell
