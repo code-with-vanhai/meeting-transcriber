@@ -4,11 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tinyasr::{Models, Transcription, Word, DEFAULT_BEAM};
-#[cfg(all(windows, feature = "desktop"))]
-use tinyasr::{Options, Session};
+use tinyasr::{Event, Models, Word};
 
-use super::audio;
+use super::{asr_turn::Recognizer, audio};
 use crate::core::{Cue, Transcript};
 
 #[derive(Clone, Copy, Default)]
@@ -26,7 +24,7 @@ impl Language {
         }
     }
 
-    fn code(self) -> &'static str {
+    pub(super) fn code(self) -> &'static str {
         match self {
             Self::Vietnamese => "vi",
             Self::English => "en",
@@ -50,47 +48,28 @@ pub(super) fn models(model_dir: &Path, lang: Language) -> io::Result<Models> {
     Ok(models)
 }
 
-pub(super) fn file_session(models: &Models, lang: Language) -> io::Result<Transcription<'_>> {
-    Transcription::new(models, lang.code(), DEFAULT_BEAM).map_err(io::Error::other)
-}
-
-#[cfg(all(windows, feature = "desktop"))]
-pub(super) fn live_session(models: &Models, lang: Language) -> io::Result<Session<'_>> {
-    let start = Instant::now();
-    let options = Options {
-        clock: Some(Box::new(move || start.elapsed().as_secs_f64())),
-        low_cpu: true,
-        ..Options::default()
-    };
-    Session::new(models, lang.code(), options).map_err(io::Error::other)
-}
-
 pub(super) fn transcribe(input: &Path, model_dir: &Path, lang: Language) -> io::Result<Vec<Cue>> {
     let start = Instant::now();
     let models = models(model_dir, lang)?;
-    let mut engine = file_session(&models, lang)?;
+    let mut engine = Recognizer::new(&models, lang, false)?;
     let load = start.elapsed();
     let mut transcript = Transcript::default();
     let mut inference = Duration::ZERO;
     let mut samples = 0_u64;
+    let mut result = Ok(());
     audio::stream(input, |chunk| {
-        let start = Instant::now();
-        engine.push(chunk);
-        for words in engine.by_ref() {
-            if let Some(cue) = cue(words.iter()) {
-                transcript.commit(cue);
-            }
+        if result.is_ok() {
+            let start = Instant::now();
+            result = engine.push(chunk, |event, offset| {
+                commit(&mut transcript, event, offset)
+            });
+            inference += start.elapsed();
+            samples += chunk.len() as u64;
         }
-        inference += start.elapsed();
-        samples += chunk.len() as u64;
     })?;
+    result?;
     let start = Instant::now();
-    engine.finish();
-    for words in engine {
-        if let Some(cue) = cue(words.iter()) {
-            transcript.commit(cue);
-        }
-    }
+    engine.finish(|event, offset| commit(&mut transcript, event, offset));
     inference += start.elapsed();
     let duration_ms = samples * 1000 / u64::from(tinyasr::SAMPLE_RATE);
     eprintln!(
@@ -101,9 +80,18 @@ pub(super) fn transcribe(input: &Path, model_dir: &Path, lang: Language) -> io::
     Ok(transcript.finish(duration_ms))
 }
 
-pub(super) fn cue<'a>(words: impl Iterator<Item = &'a Word>) -> Option<Cue> {
+pub(super) fn commit(transcript: &mut Transcript, event: Event, offset: i64) {
+    if let Event::Commit(words) = event {
+        if let Some(cue) = cue(words.iter(), offset) {
+            transcript.commit(cue);
+        }
+    }
+}
+
+pub(super) fn cue<'a>(words: impl Iterator<Item = &'a Word>, offset: i64) -> Option<Cue> {
     let mut words = words.peekable();
-    let ms = |seconds: f32| (f64::from(seconds) * 1000.0).round() as u64;
+    let ms =
+        |seconds: f32| ((f64::from(seconds) * 1000.0).round() as u64).saturating_add_signed(offset);
     let start_ms = ms(words.peek()?.start);
     let mut end_ms = start_ms;
     let mut text = String::new();

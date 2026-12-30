@@ -1,6 +1,45 @@
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+const BUFFER_SAMPLES: u64 = 15 * 16_000;
+
+#[derive(Default)]
+pub(crate) struct AudioBudget(AtomicU64);
+
+impl AudioBudget {
+    pub(crate) fn reserve(&self, samples: u64) -> bool {
+        let mut queued = self.0.load(Relaxed);
+        loop {
+            if samples > BUFFER_SAMPLES - queued {
+                return false;
+            }
+            match self
+                .0
+                .compare_exchange_weak(queued, queued + samples, Relaxed, Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => queued = actual,
+            }
+        }
+    }
+
+    pub(crate) fn release(&self, samples: u64) {
+        self.0.fetch_sub(samples, Relaxed);
+    }
+
+    pub(crate) fn queued_ms(&self) -> u64 {
+        self.0.load(Relaxed) / 16
+    }
+}
+
 const TICKS_PER_SAMPLE: u64 = 625; // 16 kHz on the WASAPI 100 ns clock.
 const SILENCE_GUARD: u64 = 3_000_000; // Leave 300 ms for a packet still in flight.
 const TIMESTAMP_JITTER: u64 = 32; // 2 ms; keep samples rather than trimming them.
+
+/// A flagged time jump between active packets is evidence of lost audio. A
+/// silent packet or an idle endpoint restarting is not.
+pub(crate) fn confirmed_gap(ticks: u64, before: bool, after: bool, flagged: bool) -> bool {
+    flagged && before && after && (20_001..=1_500_000).contains(&ticks)
+}
 
 pub(crate) struct Timeline {
     origin: u64,
@@ -38,7 +77,30 @@ impl Timeline {
 
 #[cfg(test)]
 mod tests {
-    use super::Timeline;
+    use super::{confirmed_gap, AudioBudget, Timeline};
+
+    #[test]
+    fn backlog_survives_short_stall_then_rejects_only_excess_audio() {
+        let budget = AudioBudget::default();
+        for _ in 0..1500 {
+            assert!(budget.reserve(160));
+        }
+        assert!(!budget.reserve(1));
+        assert_eq!(budget.queued_ms(), 15_000);
+        budget.release(1600);
+        assert_eq!(budget.queued_ms(), 14_900);
+        assert!(budget.reserve(1600));
+        assert!(!budget.reserve(1));
+    }
+
+    #[test]
+    fn gap_requires_continuous_active_packets_and_a_measurable_jump() {
+        assert!(confirmed_gap(100_000, true, true, true));
+        assert!(!confirmed_gap(100_000, false, true, true));
+        assert!(!confirmed_gap(5_000_000, true, true, true));
+        assert!(!confirmed_gap(0, true, true, true));
+        assert!(!confirmed_gap(100_000, true, true, false));
+    }
 
     #[test]
     fn speaker_and_mic_keep_offsets_from_the_same_start_through_silence() {

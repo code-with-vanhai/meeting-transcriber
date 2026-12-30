@@ -1,16 +1,15 @@
 //! Speaker loopback and microphone streams on the shared QPC timeline.
 use std::{
-    collections::HashSet,
     io, ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use windows::{
-    core::{Interface, HRESULT, PCWSTR},
+    core::{HRESULT, PCWSTR},
     Win32::{
         Foundation::{CloseHandle, ERROR_NOT_FOUND, HANDLE, WAIT_FAILED, WAIT_TIMEOUT},
         Media::Audio::*,
@@ -23,16 +22,12 @@ use windows::{
 
 use super::{
     notify::{self, Shared},
-    sessions, Apartment, RATE,
+    Apartment, RATE,
 };
 
 /// Shared-mode buffer: event-driven loopback needs an explicit duration on some builds.
 const BUFFER: i64 = 1_000_000;
 const WAIT: Duration = Duration::from_millis(50);
-const SCAN: Duration = Duration::from_millis(250);
-const REFRESH: Duration = Duration::from_secs(2);
-/// Session peak that counts as audible (-46 dBFS).
-const AUDIBLE: f32 = 0.005;
 /// 100 ns per sample at RATE.
 const SAMPLE_TICKS: u64 = 10_000_000 / RATE as u64;
 
@@ -49,7 +44,6 @@ pub(super) fn capture(
     id: Option<&str>,
     stop: &AtomicBool,
     mut on_packet: impl FnMut(u64, &[i16], bool) -> io::Result<()>,
-    mut on_notice: impl FnMut(bool),
 ) -> io::Result<()> {
     let _apartment = Apartment::enter()?;
     let enumerator = super::enumerator().map_err(io::Error::other)?;
@@ -123,21 +117,7 @@ pub(super) fn capture(
     }
     // SAFETY: Client, event and capture service are initialized and alive.
     unsafe { client.Start() }.map_err(stream_error)?;
-    let monitor = if speaker {
-        // SAFETY: The live endpoint supports activating an audio session manager.
-        unsafe { endpoint.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }.ok()
-    } else {
-        None
-    };
-    let outcome = run(
-        &stream,
-        ready.0,
-        stop,
-        &shared,
-        monitor.as_ref(),
-        &mut on_packet,
-        &mut on_notice,
-    );
+    let outcome = run(&stream, ready.0, stop, &shared, &mut on_packet);
     // SAFETY: Start succeeded and no capture buffer remains checked out.
     let stopped = unsafe { client.Stop() }.map_err(stream_error);
     outcome.and(stopped)
@@ -154,14 +134,10 @@ fn run(
     ready: HANDLE,
     stop: &AtomicBool,
     shared: &Shared,
-    monitor: Option<&IAudioSessionManager2>,
     on_packet: &mut impl FnMut(u64, &[i16], bool) -> io::Result<()>,
-    on_notice: &mut impl FnMut(bool),
 ) -> io::Result<()> {
     let mut samples = Vec::new();
-    let mut end = 0;
-    let (mut teams, mut other) = (HashSet::new(), false);
-    let (mut scanned, mut refreshed) = (Instant::now() - SCAN, Instant::now() - REFRESH);
+    let mut previous = (0, false);
     loop {
         shared.lost()?;
         if stop.load(Ordering::Relaxed) {
@@ -174,23 +150,7 @@ fn run(
         }
         // Also poll on timeout so an endpoint that stops signaling cannot hide invalidation.
         if state.0 == 0 || state == WAIT_TIMEOUT {
-            drain(stream, &mut samples, &mut end, on_packet)?;
-        }
-        let Some(monitor) = monitor else { continue };
-        if scanned.elapsed() < SCAN {
-            continue;
-        }
-        scanned = Instant::now();
-        if refreshed.elapsed() >= REFRESH {
-            refreshed = Instant::now();
-            if let Ok(current) = sessions::teams_pids() {
-                teams = current;
-            }
-        }
-        let audible = other_audible(monitor, &teams);
-        if audible != other {
-            other = audible;
-            on_notice(audible);
+            drain(stream, &mut samples, &mut previous, on_packet)?;
         }
     }
 }
@@ -199,7 +159,7 @@ fn run(
 fn drain(
     stream: &IAudioCaptureClient,
     samples: &mut Vec<i16>,
-    end: &mut u64,
+    previous: &mut (u64, bool),
     on_packet: &mut impl FnMut(u64, &[i16], bool) -> io::Result<()>,
 ) -> io::Result<()> {
     loop {
@@ -241,33 +201,19 @@ fn drain(
         } else {
             qpc
         }
-        .max(*end);
-        *end = start + duration;
-        on_packet(start, samples, has(AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY))?;
+        .max(previous.0);
+        let audible =
+            !has(AUDCLNT_BUFFERFLAGS_SILENT) && samples.iter().any(|s| s.unsigned_abs() > 1);
+        let lost = crate::core::live_time::confirmed_gap(
+            start.saturating_sub(previous.0),
+            previous.1,
+            audible,
+            has(AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)
+                && !has(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR),
+        );
+        *previous = (start + duration, audible);
+        on_packet(start, samples, lost)?;
     }
-}
-
-/// Whether an application other than Teams is currently rendering on the endpoint.
-fn other_audible(monitor: &IAudioSessionManager2, teams: &HashSet<u32>) -> bool {
-    // SAFETY: The manager is live on this COM thread.
-    let Ok(sessions) = (unsafe { monitor.GetSessionEnumerator() }) else {
-        return false;
-    };
-    // SAFETY: The enumerator is live on this COM thread.
-    let Ok(count) = (unsafe { sessions.GetCount() }) else {
-        return false;
-    };
-    (0..count).any(|index| {
-        // SAFETY: The index is within the live enumerator's reported count.
-        let Ok(control) = unsafe { sessions.GetSession(index) }
-            .and_then(|session| session.cast::<IAudioSessionControl2>())
-        else {
-            return false;
-        };
-        sessions::active(&control)
-            && sessions::pid(&control).is_some_and(|pid| !teams.contains(&pid))
-            && sessions::peak(&control).is_some_and(|peak| peak > AUDIBLE)
-    })
 }
 
 fn stream_error(error: windows::core::Error) -> io::Error {

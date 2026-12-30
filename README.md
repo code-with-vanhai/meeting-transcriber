@@ -66,8 +66,11 @@ cargo test
 cargo build --release
 ```
 
-Files use TinyASR’s offline transcriber, which applies voice activity detection
-before speech decoding. Live uses streaming partials and full-context finals.
+Both modes use TinyASR’s streaming recognizer; file mode saves only final text
+and uses a fixed decoding schedule. Live also displays partial text and adjusts
+the re-decode schedule to the CPU. Long stretches of exact digital silence
+retain their timestamps without continuously running inference. Speaker and
+mic each have a 15-second sample budget and a fixed packet limit.
 SRT uses model-reported times; concurrent speaker output and mic cues may
 overlap because they have independent timelines.
 

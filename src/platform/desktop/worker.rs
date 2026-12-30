@@ -12,6 +12,7 @@ use crate::core::{Cue, Transcript};
 
 use super::super::{
     asr::{self, Language},
+    asr_turn::Recognizer,
     audio::decoder,
 };
 
@@ -22,8 +23,8 @@ pub(super) use live::run_live;
 pub(super) enum Event {
     Running(Option<u64>),
     Progress(u64, Vec<Cue>),
-    /// Partial, new finals, elapsed ms, whether another app is audible, discontinuity count.
-    Live(Option<Cue>, Vec<Cue>, u64, bool, u64),
+    /// Partial, new finals, elapsed ms and confirmed discontinuity count.
+    Live(Option<Cue>, Vec<Cue>, u64, u64),
     Finished(Vec<Cue>, io::Result<()>, bool),
 }
 
@@ -45,14 +46,6 @@ fn load(lang: Language) -> io::Result<tinyasr::Models> {
     asr::models(&dir, lang)
 }
 
-fn drain(engine: &mut tinyasr::Transcription<'_>, transcript: &mut Transcript) {
-    for words in engine.by_ref() {
-        if let Some(cue) = asr::cue(words.iter()) {
-            transcript.commit(cue);
-        }
-    }
-}
-
 pub(super) fn run(input: &Path, lang: Language, stop: &AtomicBool, tx: &SyncSender<Event>) {
     let stopped = || stop.load(Ordering::Relaxed);
     let mut transcript = Transcript::default();
@@ -64,17 +57,19 @@ pub(super) fn run(input: &Path, lang: Language, stop: &AtomicBool, tx: &SyncSend
         if stopped() {
             return Ok(());
         }
-        let mut engine = asr::file_session(&models, lang)?;
+        let mut engine = Recognizer::new(&models, lang, false)?;
+        let mut result = Ok(());
         let mut last = Instant::now();
         decoder::decode_controlled(
             input,
             &mut |chunk| {
-                if stopped() {
+                if stopped() || result.is_err() {
                     return;
                 }
-                engine.push(chunk);
+                result = engine.push(chunk, |event, offset| {
+                    asr::commit(&mut transcript, event, offset)
+                });
                 samples += chunk.len() as u64;
-                drain(&mut engine, &mut transcript);
                 if last.elapsed() >= Duration::from_millis(200) {
                     let finals = transcript.finals();
                     let _ = tx.send(Event::Progress(ms(samples), finals[shown..].to_vec()));
@@ -87,9 +82,9 @@ pub(super) fn run(input: &Path, lang: Language, stop: &AtomicBool, tx: &SyncSend
                 let _ = tx.send(Event::Running(duration));
             }),
         )?;
+        result?;
         if !stopped() {
-            engine.finish();
-            drain(&mut engine, &mut transcript);
+            engine.finish(|event, offset| asr::commit(&mut transcript, event, offset));
         }
         Ok(())
     })();

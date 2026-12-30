@@ -135,8 +135,8 @@ impl Ui {
                 Event::Progress(elapsed, cues) if file => {
                     self.file_progress(elapsed, cues, stopping)
                 }
-                Event::Live(partial, finals, elapsed, other, gaps) if !file => {
-                    self.live_event(elapsed, other, gaps);
+                Event::Live(partial, finals, elapsed, gaps) if !file => {
+                    self.live_event(elapsed, gaps);
                     if !finals.is_empty() {
                         let first = self.cues.is_empty();
                         self.append(&desktop_text(&finals, false));
@@ -252,7 +252,7 @@ impl Ui {
                 &error.to_string(),
             ),
             Err(error) => self.fail(
-                "× Không chép hết tệp. Kiểm tra chi tiết hoặc chọn tệp khác.",
+                "Không chép hết tệp. Kiểm tra chi tiết hoặc chọn tệp khác.",
                 &error.to_string(),
             ),
             Ok(()) if stopped => self.status("✓ Đã dừng. Phần đã chép được giữ lại."),

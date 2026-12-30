@@ -13,7 +13,6 @@ pub(super) struct Live {
     pub(super) headphones_dismissed: bool,
     gaps: u64,
     anchor: Option<(u64, u64)>,
-    other_audible: bool,
     clock_second: Option<u64>,
     pub(super) export_srt: bool,
 }
@@ -178,11 +177,6 @@ impl Ui {
                 "Phiên đã kết thúc. Xuất bản chép hoặc bắt đầu phiên mới (Ctrl+Enter)."
             })
         };
-        if running && self.live.other_audible {
-            banner
-                .text
-                .push_str(" · Có thể có âm thanh từ ứng dụng khác.");
-        }
         if running && self.live.gaps != 0 {
             banner.text.push_str(" · ! Thu âm có đoạn gián đoạn.");
         }
@@ -206,7 +200,6 @@ impl Ui {
         self.live.lost_at = None;
         self.live.headphones_dismissed = false;
         self.live.gaps = 0;
-        self.live.other_audible = false;
         self.live.clock_second = None;
         let name = format!("{}.txt", settings::live_name());
         let source = settings::documents()
@@ -224,13 +217,12 @@ impl Ui {
         self.live_describe();
     }
 
-    pub(super) fn live_event(&mut self, elapsed: u64, other: bool, gaps: u64) {
+    pub(super) fn live_event(&mut self, elapsed: u64, gaps: u64) {
         let first = self.live.anchor.is_none();
         if let Ok(now) = live_capture::now() {
             self.live.anchor = Some((now, elapsed));
         }
-        if first || other != self.live.other_audible || gaps != self.live.gaps {
-            self.live.other_audible = other;
+        if first || gaps != self.live.gaps {
             self.live.gaps = gaps;
             self.live_show_banner();
         }

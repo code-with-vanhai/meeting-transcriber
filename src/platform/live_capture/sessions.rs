@@ -1,4 +1,4 @@
-//! Process and audio-session helpers shared by enumeration and monitoring.
+//! Process and audio-session helpers for endpoint selection.
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -9,7 +9,7 @@ use windows::{
     core::{Interface, Result},
     Win32::{
         Foundation::{CloseHandle, HANDLE},
-        Media::Audio::{Endpoints::IAudioMeterInformation, *},
+        Media::Audio::*,
         System::{
             Com::CLSCTX_ALL,
             Diagnostics::ToolHelp::{
@@ -118,11 +118,4 @@ pub(super) fn pid(control: &IAudioSessionControl2) -> Option<u32> {
 pub(super) fn active(control: &IAudioSessionControl2) -> bool {
     // SAFETY: The control is live on this COM thread.
     unsafe { control.GetState() }.is_ok_and(|state| state == AudioSessionStateActive)
-}
-
-/// Current session peak (0.0 to 1.0) when its meter is readable.
-pub(super) fn peak(control: &IAudioSessionControl2) -> Option<f32> {
-    let meter: IAudioMeterInformation = control.cast().ok()?;
-    // SAFETY: The session meter is live on this COM thread.
-    unsafe { meter.GetPeakValue() }.ok()
 }

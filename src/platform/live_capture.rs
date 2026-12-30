@@ -45,16 +45,13 @@ pub(super) fn devices() -> io::Result<Vec<Device>> {
 ///
 /// `Some(id)` captures the speaker endpoint loopback; `None` the default microphone.
 /// `on_packet` receives absolute QPC 100 ns timestamps, mono 16 kHz samples and the
-/// WASAPI discontinuity flag. It may
-/// error to abort (bounded queue overflow). `on_notice` reports changes of whether an
-/// application other than Teams is audible on the speaker endpoint.
+/// confirmed gap indicator. It may error to abort on bounded queue overflow.
 pub(super) fn capture(
     id: Option<&str>,
     stop: &AtomicBool,
     on_packet: impl FnMut(u64, &[i16], bool) -> io::Result<()>,
-    on_notice: impl FnMut(bool),
 ) -> io::Result<()> {
-    stream::capture(id, stop, on_packet, on_notice)
+    stream::capture(id, stop, on_packet)
 }
 
 /// QueryPerformanceCounter on the 100 ns timeline of capture timestamps.

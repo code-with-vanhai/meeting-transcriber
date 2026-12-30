@@ -2,32 +2,40 @@ use std::{
     fs::OpenOptions,
     io::{self, Write},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
     },
     thread::{self, ScopedJoinHandle},
     time::{Duration, Instant},
 };
 
-use tinyasr::{Event as AsrEvent, Session};
+use tinyasr::Event as AsrEvent;
 
 use super::{load, Event};
 use crate::{
-    core::{live_time::Timeline, Cue},
+    core::{
+        live_time::{AudioBudget, Timeline},
+        Cue,
+    },
     platform::{
         asr::{self, Language},
+        asr_turn::Recognizer,
         live_capture,
     },
 };
 
-const RATE: u64 = tinyasr::SAMPLE_RATE as u64;
-const QUEUE: usize = 128;
+const QUEUE: usize = 2048;
+const MIC_BATCH: usize = 16;
 const TICK: Duration = Duration::from_millis(40);
 const UI: Duration = Duration::from_millis(250);
 const METRICS: Duration = Duration::from_secs(1);
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SESSION: Duration = Duration::from_secs(8 * 60 * 60);
 const METRICS_ENV: &str = "MEETING_TRANSCRIBER_METRICS";
+
+fn overload() -> io::Error {
+    io::Error::other("Bộ chép không theo kịp âm thanh; bộ đệm đã đầy.")
+}
 
 struct Packet {
     time: u64,
@@ -38,8 +46,7 @@ struct Packet {
 struct Channel<'scope> {
     inbox: Receiver<Packet>,
     handle: ScopedJoinHandle<'scope, io::Result<()>>,
-    queued: &'scope AtomicU64,
-    audible: &'scope AtomicBool,
+    queued: &'scope AudioBudget,
 }
 
 impl<'scope> Channel<'scope> {
@@ -47,51 +54,45 @@ impl<'scope> Channel<'scope> {
         scope: &'scope thread::Scope<'scope, '_>,
         id: Option<&'scope str>,
         stop: &'scope AtomicBool,
-        queued: &'scope AtomicU64,
-        audible: &'scope AtomicBool,
+        queued: &'scope AudioBudget,
     ) -> Self {
         let (send, inbox) = mpsc::sync_channel(QUEUE);
         let handle = scope.spawn(move || {
-            live_capture::capture(
-                id,
-                stop,
-                |time, samples, discontinuity| {
-                    queued.fetch_add(samples.len() as u64, Relaxed);
-                    send.try_send(Packet {
-                        time,
-                        samples: samples.to_vec(),
-                        discontinuity,
-                    })
-                    .map_err(|error| {
-                        queued.fetch_sub(samples.len() as u64, Relaxed);
-                        match error {
-                            mpsc::TrySendError::Full(_) => {
-                                io::Error::other("Bộ chép không theo kịp âm thanh; bộ đệm đã đầy.")
-                            }
-                            mpsc::TrySendError::Disconnected(_) => {
-                                io::Error::new(io::ErrorKind::Interrupted, "Phiên chép đã đóng.")
-                            }
+            live_capture::capture(id, stop, |time, samples, discontinuity| {
+                let n = samples.len() as u64;
+                if !queued.reserve(n) {
+                    return Err(overload());
+                }
+                send.try_send(Packet {
+                    time,
+                    samples: samples.to_vec(),
+                    discontinuity,
+                })
+                .map_err(|error| {
+                    queued.release(n);
+                    match error {
+                        mpsc::TrySendError::Full(_) => overload(),
+                        mpsc::TrySendError::Disconnected(_) => {
+                            io::Error::new(io::ErrorKind::Interrupted, "Phiên chép đã đóng.")
                         }
-                    })
-                },
-                |playing| audible.store(playing, Relaxed),
-            )
+                    }
+                })
+            })
         });
         Self {
             inbox,
             handle,
             queued,
-            audible,
         }
     }
 
     fn accept(&self, feed: &mut Feed<'_>, packet: Packet) -> io::Result<()> {
-        self.queued.fetch_sub(packet.samples.len() as u64, Relaxed);
+        self.queued.release(packet.samples.len() as u64);
         feed.packet(packet)
     }
 
     fn queued_ms(&self) -> u64 {
-        self.queued.load(Relaxed) * 1000 / RATE
+        self.queued.queued_ms()
     }
 
     fn finish(self, feed: &mut Feed<'_>) -> io::Result<()> {
@@ -110,7 +111,7 @@ impl<'scope> Channel<'scope> {
 }
 
 struct Feed<'a> {
-    engine: Session<'a>,
+    engine: Recognizer<'a>,
     time: Timeline,
     partial: Option<Cue>,
     ready: Vec<Cue>,
@@ -124,7 +125,7 @@ struct Feed<'a> {
 }
 
 impl<'a> Feed<'a> {
-    fn new(engine: Session<'a>, origin: u64, suffix: &'static str) -> Self {
+    fn new(engine: Recognizer<'a>, origin: u64, suffix: &'static str) -> Self {
         Self {
             engine,
             time: Timeline::new(origin),
@@ -154,32 +155,35 @@ impl<'a> Feed<'a> {
         self.mono
             .extend(packet.samples.into_iter().map(|s| f32::from(s) / 32768.0));
         let start = Instant::now();
-        let events = self.engine.push(&self.mono);
+        let mut events = Vec::new();
+        let result = self
+            .engine
+            .push(&self.mono, |event, offset| events.push((event, offset)));
         self.inference += start.elapsed();
         self.time.advance(self.mono.len() as u64);
         self.apply(events);
-        Ok(())
+        result
     }
 
-    fn silence(&mut self, mut count: u64) {
-        const ZERO: [f32; 1600] = [0.0; 1600];
-        while count != 0 {
-            let n = count.min(ZERO.len() as u64) as usize;
-            let start = Instant::now();
-            let events = self.engine.push(&ZERO[..n]);
-            self.inference += start.elapsed();
-            self.time.advance(n as u64);
-            self.apply(events);
-            count -= n as u64;
+    fn silence(&mut self, count: u64) {
+        if count == 0 {
+            return;
         }
+        let start = Instant::now();
+        let mut events = Vec::new();
+        self.engine
+            .silence(count, |event, offset| events.push((event, offset)));
+        self.inference += start.elapsed();
+        self.time.advance(count);
+        self.apply(events);
     }
 
-    fn apply(&mut self, events: Vec<AsrEvent>) {
-        for event in events {
+    fn apply(&mut self, events: Vec<(AsrEvent, i64)>) {
+        for (event, offset) in events {
             match event {
                 AsrEvent::Commit(words) => {
                     self.changed |= self.partial.take().is_some();
-                    if let Some(mut cue) = asr::cue(words.iter()) {
+                    if let Some(mut cue) = asr::cue(words.iter(), offset) {
                         cue.start_ms = cue.start_ms.max(self.last_end);
                         cue.end_ms = cue.end_ms.min(self.time.fed_ms());
                         if cue.end_ms > cue.start_ms {
@@ -191,7 +195,7 @@ impl<'a> Feed<'a> {
                     }
                 }
                 AsrEvent::Partial { open, tail } => {
-                    let next = asr::cue(open.iter().chain(&tail)).map(|mut cue| {
+                    let next = asr::cue(open.iter().chain(&tail), offset).map(|mut cue| {
                         cue.text.push_str(self.suffix);
                         cue
                     });
@@ -203,10 +207,16 @@ impl<'a> Feed<'a> {
                 _ => {}
             }
         }
+        if !self.engine.active() {
+            self.changed |= self.partial.take().is_some();
+        }
     }
 
     fn flush(&mut self) {
-        let events = self.engine.finish();
+        let mut events = Vec::new();
+        self.engine
+            .finish(|event, offset| events.push((event, offset)));
+        self.changed |= self.partial.take().is_some();
         self.apply(events);
     }
 }
@@ -280,27 +290,24 @@ fn recognize(
     let models = load(lang)?;
     let mut metrics = Metrics::open()?;
     let origin = live_capture::now()?;
-    let mut speaker_feed = Feed::new(asr::live_session(&models, lang)?, origin, "");
+    let mut speaker_feed = Feed::new(Recognizer::new(&models, lang, true)?, origin, "");
     let mut mic_feed = mic
-        .map(|_| asr::live_session(&models, lang))
+        .map(|_| Recognizer::new(&models, lang, true))
         .transpose()?
         .map(|engine| Feed::new(engine, origin, " (micro)"));
     if stop.load(Relaxed) {
         return Ok((Vec::new(), Ok(()), true));
     }
-    let (speaker_queued, mic_queued) = (AtomicU64::new(0), AtomicU64::new(0));
-    let audible = AtomicBool::new(false);
+    let (speaker_queued, mic_queued) = (AudioBudget::default(), AudioBudget::default());
     let mut cues = Vec::new();
     let result = thread::scope(|scope| {
-        let speaker = Channel::start(scope, Some(id), stop, &speaker_queued, &audible);
-        let mut microphone =
-            mic.map(|stop| Channel::start(scope, None, stop, &mic_queued, &audible));
+        let speaker = Channel::start(scope, Some(id), stop, &speaker_queued);
+        let mut microphone = mic.map(|stop| Channel::start(scope, None, stop, &mic_queued));
         let mut live = Live {
             tx,
             cues: &mut cues,
             bytes: 0,
             last_ui: Instant::now() - METRICS,
-            audible: false,
             gaps: 0,
         };
         let mut ended = false;
@@ -331,7 +338,7 @@ fn recognize(
             }
             let mut mic_closed = false;
             if let Some((channel, feed)) = microphone.as_ref().zip(mic_feed.as_mut()) {
-                for _ in 0..QUEUE {
+                for _ in 0..MIC_BATCH {
                     match channel.inbox.try_recv() {
                         Ok(packet) => channel.accept(feed, packet)?,
                         Err(TryRecvError::Empty) => {
@@ -356,12 +363,7 @@ fn recognize(
                 }
             }
             let elapsed = started.elapsed().as_millis() as u64;
-            live.publish(
-                &mut speaker_feed,
-                mic_feed.as_mut(),
-                elapsed,
-                speaker.audible.load(Relaxed),
-            )?;
+            live.publish(&mut speaker_feed, mic_feed.as_mut(), elapsed)?;
             if let Some(metrics) = metrics.as_mut().filter(|m| m.last.elapsed() >= METRICS) {
                 metrics.write(
                     elapsed,
@@ -396,7 +398,6 @@ struct Live<'a> {
     cues: &'a mut Vec<Cue>,
     bytes: usize,
     last_ui: Instant,
-    audible: bool,
     gaps: u64,
 }
 
@@ -406,13 +407,10 @@ impl Live<'_> {
         speaker: &mut Feed<'_>,
         mut mic: Option<&mut Feed<'_>>,
         elapsed: u64,
-        audible: bool,
     ) -> io::Result<()> {
         let gaps = speaker.gaps + mic.as_ref().map_or(0, |feed| feed.gaps);
-        let changed = speaker.changed
-            || mic.as_ref().is_some_and(|feed| feed.changed)
-            || audible != self.audible
-            || gaps != self.gaps;
+        let changed =
+            speaker.changed || mic.as_ref().is_some_and(|feed| feed.changed) || gaps != self.gaps;
         if self.last_ui.elapsed() < UI || (!changed && self.last_ui.elapsed() < METRICS) {
             return Ok(());
         }
@@ -428,11 +426,10 @@ impl Live<'_> {
         if let Some(feed) = mic {
             feed.changed = false;
         }
-        self.audible = audible;
         self.gaps = gaps;
         self.last_ui = Instant::now();
         self.tx
-            .send(Event::Live(partial, fresh, elapsed, audible, gaps))
+            .send(Event::Live(partial, fresh, elapsed, gaps))
             .map_err(io::Error::other)?;
         if self.bytes >= MAX_TEXT_BYTES {
             return Err(io::Error::other(

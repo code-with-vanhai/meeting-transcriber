@@ -3,7 +3,7 @@
 Run on Windows using the packaged EXE and the three locally provisioned model files in `models` beside it (see [README](../README.md)). Use synthetic or personal test speech, not a real meeting. Start from a fresh folder. Record the package SHA-256, Windows build, output/mic device names, test language and result of each case. Do not send audio or transcripts out of the test machine.
 
 1. **No call:** Quit Teams. Open the app and confirm Live starts on the selected output only after **Bắt đầu**, with mic off. Start with silence, play a short local spoken clip and then go silent again. Confirm elapsed advances through silence; first partial, final, and exported timestamps follow the actual audio. Check copy, TXT/SRT (no partial), stop on Esc, and the unsaved-close choices. Open/close detached subtitles without stopping capture; test always-on-top and font shortcuts. In File, open a WAV and an MP4, transcribe and export, and stop one job mid-file. Check Tab/Shift+Tab, keyboard shortcuts, and 100/125/150/200% DPI, including a monitor move and minimum window size.
-2. **One Teams test call:** If available, route Teams to a non-default output, open Live and refresh while the call is audible. Verify the recommended endpoint and manually select a different endpoint, then switch back explicitly before starting. Use Echo or a consenting test caller. With mic off and monitoring on headphones, verify a local spoken phrase that is not played back is not transcribed; heard call audio is. Play speech in another app on the same device and check the non-blocking notice and transcript. Confirm another app playing on a different output does not enter this transcript.
+2. **One Teams test call:** If available, route Teams to a non-default output, open Live and refresh while the call is audible. Verify the recommended endpoint and manually select a different endpoint, then switch back explicitly before starting. Use Echo or a consenting test caller. With mic off and monitoring on headphones, verify a local spoken phrase that is not played back is not transcribed; heard call audio is. Play speech in another app on the same device and check that it is transcribed; the app does not attempt to identify the audio owner. Confirm another app playing on a different output does not enter this transcript.
 3. **Mic and device changes:** Start a new run with **Thêm micro của tôi**. Verify local speech is marked `(micro)` and that the speaker-echo warning is shown for a non-headphone output. Change the Windows default output, unplug/disable the selected output, then change/remove the mic in a new mic-on run. Check each stop/notice, retained finals, no silent switch and explicit restart. Restart Teams during a run without changing the output: silence alone should not stop the session, and audio on the same selected output should resume without starting a new capture.
 4. **30 minutes:** Use repeated speech plus silence, first with speaker only, then with mic if comparing both modes. Capture at least 20 clearly annotated speech intervals and note visible partial/final arrival using a screen recording or external stopwatch on the same time base. Measure first text from spoken onset and final from acoustic end. Report p95 for each, sample count, queue delay trend, errors, and speech omissions (include misses, not just successful timings). Targets: 1 s first text, 2 s final. Check the visible overload/source-loss state and exported finals if either occurs, and confirm no capture continues after stop/exit.
 
@@ -18,14 +18,26 @@ Remove-Item Env:MEETING_TRANSCRIBER_METRICS
 
 The metrics file contains timing and counters only. Watch `queued_ms`,
 `mic_queued_ms`, and `capture_age_max_ms` for growth. The capture age is not the
-time to a partial or final. `discontinuities` are WASAPI discontinuity flags
-after the first packet, not ordinary silence. If there are no metrics samples,
+time to a partial or final. `discontinuities` counts flagged timestamp jumps
+between active packets (over 2 ms and at most 150 ms). A standalone WASAPI
+flag or silence-to-sound boundary does not prove audio was lost. If there are no metrics samples,
 do not report zero backlog. Test a new path and an existing path: the latter
 must report an error rather than overwrite the file.
 
-## WSL comparison (not Windows acceptance)
+For the omission regression, run `vi.wav`, `en.wav`, `stress.wav` and the Echo
+speaker WAV through File and Live. Count complete sentences, missing greetings
+and substitutions, not just total cue count; watch the beginning after both
+short and long silence. Include a video-only MP4: the error banner must show
+one cross, with the decoder error in Details. Check Live after a silent pause
+and with a second application playing: an idle restart should not show a loss
+warning, and no owner-attribution notice should appear. Compare battery/AC and
+idle/speaking CPU separately. A transient stall below the audio budget should
+recover; a sustained stall should leave a visible overload error and keep
+finals.
 
-On the same 14 s Echo excerpts, timed sequentially with release builds: the previous CLI's single-threaded streaming path took 13.81 s with speech and 7.66 s on the silent process stream. The new offline path took 0.73 s and 0.011 s respectively; one CPU with the new path took 1.52 s with speech. On the full ~90 s WAVs, the new offline path took 1.60 s with speech (three cues) and 0.083 s on the process stream (no cues), excluding model load. TinyASR's live path runs its incremental decoder before deciding voice activity and re-decodes open speech for finals; the offline path gates speech decoding and uses the model's offline segmentation. Both builds optimized TinyASR; this is not evidence of a build-flag regression. Different inputs and paths prevent extrapolating to the earlier 10-minute result.
+## Prior release comparison (WSL, not Windows acceptance)
+
+On the same 14 s Echo excerpts, timed sequentially with release builds: the previous CLI's single-threaded streaming path took 13.81 s with speech and 7.66 s on the silent process stream. The offline path in `e6e0c357` took 0.73 s and 0.011 s respectively; one CPU with the new path took 1.52 s with speech. On the full ~90 s WAVs, that offline path took 1.60 s with speech (three cues) and 0.083 s on the process stream (no cues), excluding model load. TinyASR's live path runs its incremental decoder before deciding voice activity and re-decodes open speech for finals; the offline path gates speech decoding and uses the model's offline segmentation. Both builds optimized TinyASR; this is not evidence of a build-flag regression. Different inputs and paths prevent extrapolating to the earlier 10-minute result.
 
 For the speech excerpt we compared the app's 44.1 kHz stereo downmix/resampling with independent windowed-sinc resampling to 16 kHz mono fed directly to the same TinyASR file model. Both produced identical word text and cue boundaries, including `3 ký 12` for `toa ba, ghế mười hai`. The old streaming path also made that substitution on both inputs; its other words varied. This points to recognition/segmentation rather than this resampling choice for the cited phrase. No correction dictionary is applied.
 
