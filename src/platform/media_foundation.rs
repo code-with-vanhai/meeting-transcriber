@@ -79,27 +79,9 @@ fn decode_local(path: &[u16], wav: bool, consume: &mut dyn FnMut(&[f32])) -> io:
         }
         .map_err(mf)?;
     }
-    // SAFETY: first audio was selected above; attributes are queried on a live type.
-    let (rate, channels, bits, alignment) = unsafe {
-        reader.GetCurrentMediaType(AUDIO).and_then(|format| {
-            Ok((
-                format.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?,
-                format.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?,
-                format.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)?,
-                format.GetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT)?,
-            ))
-        })
-    }
-    .map_err(mf)?;
-    if !matches!(bits, 8 | 16 | 24 | 32)
-        || !(1..=32).contains(&channels)
-        || alignment != channels * (bits / 8)
-    {
-        return Err(unsupported("invalid or unsupported decoded PCM format"));
-    }
-    let mut pcm = Pcm::new(rate, consume)?;
-    let width = (bits / 8) as usize;
-    let scale = (1_u64 << (bits - 1)) as f32 * channels as f32;
+    let mut format = PcmFormat::read(&reader)
+        .map_err(|error| io::Error::new(error.kind(), format!("initial PCM type: {error}")))?;
+    let mut pcm = Pcm::new(format.rate, consume)?;
     let mut frames = 0_u64;
     loop {
         let (mut flags, mut timestamp, mut sample) = (0, 0, None);
@@ -114,15 +96,57 @@ fn decode_local(path: &[u16], wav: bool, consume: &mut dyn FnMut(&[f32])) -> io:
                 Some(&mut sample),
             )
         }
-        .map_err(mf)?;
-        if flags & (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0) as u32
+        .map_err(|error| {
+            io::Error::other(format!(
+                "Media Foundation ReadSample: HRESULT {}, flags {flags:#010x}: {error}",
+                error.code()
+            ))
+        })?;
+        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            // The reader is unusable after this flag, even when ReadSample returned S_OK.
+            return Err(io::Error::other(format!(
+                "Media Foundation ReadSample: error flag set (flags {flags:#010x})"
+            )));
+        }
+        if flags & MF_SOURCE_READERF_NEWSTREAM.0 as u32 != 0 {
+            return Err(unsupported(format!(
+                "Media Foundation ReadSample: dynamic stream topology (flags {flags:#010x})"
+            )));
+        }
+        if flags
+            & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0
+                | MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0) as u32
             != 0
         {
-            return Err(unsupported(
-                "audio decoding failed or the PCM format changed mid-file",
-            ));
+            // A notification can accompany the first sample, and need not change
+            // the output layout. Query before interpreting any bytes from this call.
+            let next = PcmFormat::read(&reader).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("Media Foundation PCM type change (flags {flags:#010x}): {error}"),
+                )
+            })?;
+            if next.rate != format.rate {
+                if frames != 0 {
+                    return Err(unsupported(format!(
+                        "PCM sample rate changed mid-file: {} to {} Hz (flags {flags:#010x})",
+                        format.rate, next.rate
+                    )));
+                }
+                drop(pcm);
+                pcm = Pcm::new(next.rate, consume)?;
+            }
+            format = next;
         }
+        // No application transforms were installed. Stream ticks have no sample;
+        // the next nonempty sample's timestamp accounts for the gap.
         if let Some(sample) = sample {
+            let PcmFormat {
+                rate,
+                channels,
+                bits,
+                alignment,
+            } = format;
             // SAFETY: this is an owned sample from the synchronous reader.
             let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(mf)?;
             let mut data = ptr::null_mut();
@@ -139,21 +163,23 @@ fn decode_local(path: &[u16], wav: bool, consume: &mut dyn FnMut(&[f32])) -> io:
                     "invalid decoded PCM buffer",
                 ));
             }
-            let at =
-                ((timestamp.max(0) as u128 * u128::from(rate) + 5_000_000) / 10_000_000) as u64;
-            // Allow one frame of rounding jitter in the media clock. Preserve larger gaps for subtitle alignment.
-            if at > frames.saturating_add(1) {
-                if at - frames > u64::from(rate) * 60 {
-                    return Err(unsupported(
-                        "audio timeline has a gap greater than 60 seconds",
-                    ));
-                }
-                for _ in frames..at {
-                    pcm.frame(0.0);
-                }
-                frames = at;
-            }
             if len != 0 {
+                let at =
+                    ((timestamp.max(0) as u128 * u128::from(rate) + 5_000_000) / 10_000_000) as u64;
+                // Allow one frame of rounding jitter. Preserve larger gaps for subtitle alignment.
+                if at > frames.saturating_add(1) {
+                    if at - frames > u64::from(rate) * 60 {
+                        return Err(unsupported(
+                            "audio timeline has a gap greater than 60 seconds",
+                        ));
+                    }
+                    for _ in frames..at {
+                        pcm.frame(0.0);
+                    }
+                    frames = at;
+                }
+                let width = (bits / 8) as usize;
+                let scale = (1_u64 << (bits - 1)) as f32 * channels as f32;
                 // SAFETY: the lock supplies len initialized contiguous bytes and remains held throughout iteration.
                 let bytes = unsafe { slice::from_raw_parts(data, len as usize) };
                 let skip = frames.saturating_sub(at);
@@ -179,6 +205,46 @@ fn decode_local(path: &[u16], wav: bool, consume: &mut dyn FnMut(&[f32])) -> io:
     }
     pcm.flush();
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct PcmFormat {
+    rate: u32,
+    channels: u32,
+    bits: u32,
+    alignment: u32,
+}
+
+impl PcmFormat {
+    fn read(reader: &IMFSourceReader) -> io::Result<Self> {
+        let mf = |error: windows::core::Error| io::Error::other(format!("{error}"));
+        // SAFETY: the reader is live, first audio is selected, and attribute keys are static.
+        let (subtype, pcm) = unsafe {
+            reader.GetCurrentMediaType(AUDIO).and_then(|format| {
+                Ok((
+                    format.GetGUID(&MF_MT_SUBTYPE)?,
+                    Self {
+                        rate: format.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?,
+                        channels: format.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?,
+                        bits: format.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)?,
+                        alignment: format.GetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT)?,
+                    },
+                ))
+            })
+        }
+        .map_err(mf)?;
+        if subtype != MFAudioFormat_PCM
+            || !matches!(pcm.bits, 8 | 16 | 24 | 32)
+            || !(1..=32).contains(&pcm.channels)
+            || pcm.alignment != pcm.channels * (pcm.bits / 8)
+        {
+            return Err(unsupported(format!(
+                "invalid decoded PCM: subtype {subtype:?}, {} Hz, {} channels, {} bits, alignment {}",
+                pcm.rate, pcm.channels, pcm.bits, pcm.alignment
+            )));
+        }
+        Ok(pcm)
+    }
 }
 
 struct BufferLock<'a>(&'a IMFMediaBuffer);
