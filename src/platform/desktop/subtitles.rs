@@ -375,6 +375,8 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             WM_SIZE => {
                 pin_position(window);
+                // Wrapping and vertical placement depend on the whole client rectangle.
+                let _ = InvalidateRect(Some(window), None, false);
                 LRESULT(0)
             }
             WM_COMMAND if wp.0 == 1 => {
