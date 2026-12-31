@@ -378,48 +378,139 @@ unsafe extern "system" fn hover(
     }
 }
 
-pub(super) fn combo(item: &DRAWITEMSTRUCT) {
-    // SAFETY: DRAWITEM supplies a live combo and DC; this thread owns the strings and their retrieval buffer.
+pub(super) fn install_combo(hwnd: HWND) -> windows::core::Result<()> {
+    // SAFETY: the combo belongs to this thread; the callback owns no borrowed state.
+    unsafe { SetWindowSubclass(hwnd, Some(combo_proc), 1, 0).ok() }
+}
+
+unsafe extern "system" fn combo_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: this subclass owns painting only. The native combo still owns
+    // focus, input, accessibility, selection, and the separate popup window.
     unsafe {
-        let editing = item.itemState.0 & ODS_COMBOBOXEDIT.0 != 0;
-        let selected = !editing && item.itemState.0 & ODS_SELECTED.0 != 0;
-        let dc = item.hDC;
-        let p = palette();
-        let mut area = item.rcItem;
-        if editing {
-            round(
-                dc,
-                area,
-                (area.bottom - area.top) / 2,
-                theme::face_color(Kind::Face),
-                p.line,
-                1,
-            );
-        } else {
-            FillRect(
-                dc,
-                &area,
-                if selected {
-                    GetSysColorBrush(COLOR_HIGHLIGHT)
-                } else {
-                    theme::brush(Kind::Face)
-                },
-            );
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                paint_combo(hwnd, dc);
+                let _ = EndPaint(hwnd, &ps);
+                return LRESULT(0);
+            }
+            WM_PRINT | WM_PRINTCLIENT => {
+                paint_combo(hwnd, HDC(wp.0 as _));
+                return LRESULT(0);
+            }
+            WM_NCPAINT => return LRESULT(0),
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(combo_proc), 1);
+            }
+            _ => {}
         }
+        let result = DefSubclassProc(hwnd, msg, wp, lp);
+        if matches!(
+            msg,
+            WM_SETFOCUS
+                | WM_KILLFOCUS
+                | WM_ENABLE
+                | CB_SETCURSEL
+                | CB_RESETCONTENT
+                | CB_SHOWDROPDOWN
+                | WM_KEYDOWN
+                | WM_LBUTTONUP
+        ) {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        result
+    }
+}
+
+unsafe fn paint_combo(hwnd: HWND, dc: HDC) {
+    // SAFETY: the combo and paint DC are live, and its selected text is read
+    // synchronously under the same UI thread that manages the items.
+    unsafe {
+        let mut rect = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rect);
+        let d = |n| n * GetDpiForWindow(hwnd).max(96) as i32 / 96;
+        let p = palette();
+        let enabled = IsWindowEnabled(hwnd).as_bool();
+        let focused = GetFocus() == hwnd;
+        let face = if enabled {
+            theme::face_color(Kind::Face)
+        } else {
+            p.disabled
+        };
+        let ink = if enabled {
+            theme::text_color(Kind::Neutral)
+        } else {
+            p.disabled_ink
+        };
+        FillRect(dc, &rect, theme::brush(Kind::Face));
+        let pen = d(if focused || p.hc { 2 } else { 1 }).max(1);
+        round(
+            dc,
+            rect,
+            rect.bottom / 2,
+            face,
+            if focused { p.accent } else { p.line },
+            pen,
+        );
+        let x = rect.right - d(14);
+        let y = rect.bottom / 2;
+        let arrow = [
+            POINT {
+                x: x - d(4),
+                y: y - d(2),
+            },
+            POINT { x, y: y + d(2) },
+            POINT {
+                x: x + d(4),
+                y: y - d(2),
+            },
+        ];
+        stroke(dc, &arrow, d(2).max(1), ink);
+        let selected = send(hwnd, CB_GETCURSEL, 0, 0).0;
+        if selected < 0 {
+            return;
+        }
+        let font = HFONT(send(hwnd, WM_GETFONT, 0, 0).0 as _);
+        let old = SelectObject(dc, font.into());
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(ink));
+        rect.left += d(12);
+        rect.right -= d(25);
+        combo_text(hwnd, dc, selected as usize, &mut rect);
+        SelectObject(dc, old);
+    }
+}
+
+pub(super) fn combo(item: &DRAWITEMSTRUCT) {
+    if item.itemState.0 & ODS_COMBOBOXEDIT.0 != 0 {
+        return;
+    }
+    // SAFETY: DRAWITEM supplies the live popup DC and owning combo.
+    unsafe {
+        let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
+        let dc = item.hDC;
+        let mut area = item.rcItem;
+        FillRect(
+            dc,
+            &area,
+            if selected {
+                GetSysColorBrush(COLOR_HIGHLIGHT)
+            } else {
+                theme::brush(Kind::Face)
+            },
+        );
         if item.itemID == u32::MAX {
             return;
         }
-        let len = send(item.hwndItem, CB_GETLBTEXTLEN, item.itemID as usize, 0).0;
-        if len <= 0 {
-            return;
-        }
-        let mut text = vec![0u16; len as usize + 1];
-        send(
-            item.hwndItem,
-            CB_GETLBTEXT,
-            item.itemID as usize,
-            text.as_mut_ptr() as isize,
-        );
         area.left += 8 * GetDpiForWindow(item.hwndItem) as i32 / 96;
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(
@@ -430,12 +521,39 @@ pub(super) fn combo(item: &DRAWITEMSTRUCT) {
                 theme::text_color(Kind::Neutral)
             }),
         );
-        chat_view::draw_text(
-            dc,
-            &text[..len as usize],
-            &mut area,
-            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
+        combo_text(item.hwndItem, dc, item.itemID as usize, &mut area);
+    }
+}
+
+unsafe fn combo_text(hwnd: HWND, dc: HDC, index: usize, area: &mut RECT) {
+    // SAFETY: synchronous requests on a live native combo; the item cannot
+    // change between the length query and copy on this thread.
+    unsafe {
+        let len = send(hwnd, CB_GETLBTEXTLEN, index, 0).0;
+        if len <= 0 {
+            return;
+        }
+        let mut text = vec![0u16; len as usize + 1];
+        let copied = send(hwnd, CB_GETLBTEXT, index, text.as_mut_ptr() as isize).0;
+        if copied > 0 {
+            chat_view::draw_text(
+                dc,
+                &text[..copied as usize],
+                area,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+    }
+}
+
+fn stroke(dc: HDC, points: &[POINT], width: i32, color: u32) {
+    // SAFETY: the points are live for the call; the owned pen is deselected before deletion.
+    unsafe {
+        let pen = CreatePen(PS_SOLID, width, COLORREF(color));
+        let old = SelectObject(dc, pen.into());
+        let _ = Polyline(dc, points);
+        SelectObject(dc, old);
+        let _ = DeleteObject(pen.into());
     }
 }
 
@@ -579,14 +697,36 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
             body.top = title.bottom + d(1);
             body.right -= d(8);
             chat_view::draw_text(dc, hint.as_wide(), &mut body, DT_NOPREFIX | DT_WORDBREAK);
-        } else if id == END || id == REFRESH {
+        } else if id == REFRESH {
+            let x = (body.left + body.right) / 2;
+            let y = (body.top + body.bottom) / 2;
+            let point = |(dx, dy)| POINT {
+                x: x + d(dx),
+                y: y + d(dy),
+            };
+            let head = [(6, -7), (6, -3), (2, -3)].map(point);
+            let loop_points = [
+                (6, -3),
+                (3, -6),
+                (-2, -7),
+                (-6, -4),
+                (-7, 0),
+                (-6, 4),
+                (-2, 7),
+                (2, 7),
+                (6, 4),
+            ]
+            .map(point);
+            stroke(dc, &loop_points, d(2).max(1), ink);
+            stroke(dc, &head, d(2).max(1), ink);
+        } else if id == END {
             icon(
                 dc,
                 id,
                 (body.left + body.right) / 2,
                 (body.top + body.bottom) / 2,
                 d(1).max(1),
-                if id == END { p.accent } else { ink },
+                p.accent,
             );
         } else {
             let mut extent = windows::Win32::Foundation::SIZE::default();
@@ -645,20 +785,6 @@ fn icon(dc: HDC, id: usize, x: i32, y: i32, s: i32, color: u32) {
                 if id != END {
                     poly(&[(-6, 4), (-6, 6), (6, 6), (6, 4)]);
                 }
-            }
-            REFRESH => {
-                let _ = Arc(
-                    dc,
-                    x - 6 * s,
-                    y - 6 * s,
-                    x + 6 * s,
-                    y + 6 * s,
-                    x + 6 * s,
-                    y - s,
-                    x + 3 * s,
-                    y - 6 * s,
-                );
-                poly(&[(3, -6), (6, -3), (2, -2)]);
             }
             COPY => {
                 poly(&[(-3, -4), (5, -4), (5, 6), (-3, 6), (-3, -4)]);

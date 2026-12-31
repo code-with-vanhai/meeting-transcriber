@@ -135,7 +135,12 @@ impl Ui {
             }
             x if x == SUBTITLE_CLOSED as usize => self.controls(),
             x if x == WM_CLOSE as usize => self.close(),
-            x if x == WM_SIZE as usize => self.layout(false),
+            x if x == WM_SIZE as usize => {
+                LAYOUT_PENDING.set(false);
+                if !SIZING.get() {
+                    self.layout(false);
+                }
+            }
             x if x == WM_DPICHANGED as usize
                 || x == WM_SETTINGCHANGE as usize
                 || x == WM_SYSCOLORCHANGE as usize =>

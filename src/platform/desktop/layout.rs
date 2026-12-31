@@ -126,8 +126,9 @@ impl Ui {
                 place(self.refresh, width - language - row - gap, y, row, row);
                 place(self.language, width - language, y, language, 4 * row);
                 y += row + gap;
-                place(self.source_hint, 0, y, width, line);
-                y += line + dip(10);
+                let hint_height = dip(20).max(self.font_height + dip(8));
+                place(self.source_hint, 0, y, width, hint_height);
+                y += hint_height + dip(10);
                 let card = (4 * line + gap + dip(5)).max(dip(66));
                 place(self.record, 0, y, width, card);
                 y += card;
@@ -208,7 +209,7 @@ impl Ui {
                 }
             }
             let header = y + dip(8);
-            let list_bottom = bar_top - dip(20);
+            let list_bottom = bar_top;
             let _ = MoveWindow(
                 self.edit,
                 0,
@@ -237,13 +238,7 @@ impl Ui {
             let primary_top = util_top + row + gap;
             place(self.start, 0, primary_top, width, primary);
             place(self.stop, 0, primary_top, width, primary);
-            place(
-                self.end,
-                (width - end_diameter) / 2,
-                bar_top - end_diameter / 2,
-                end_diameter,
-                end_diameter,
-            );
+            chat_view::place_end(self.edit, self.end, end_diameter, gap);
             chrome::state(
                 live,
                 self.record_on,

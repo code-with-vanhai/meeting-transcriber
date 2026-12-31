@@ -36,7 +36,7 @@ impl Ui {
             Ok::<_, windows::core::Error>(handle)
         };
         let combo = |id| {
-            child(
+            let handle = child(
                 w!("COMBOBOX"),
                 w!(""),
                 WS_TABSTOP
@@ -44,9 +44,12 @@ impl Ui {
                     | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32),
                 none,
                 id,
-            )
+            )?;
+            chrome::install_combo(handle)?;
+            Ok::<_, windows::core::Error>(handle)
         };
         // Win32 creation order is the keyboard tab order.
+        let end;
         let mut ui = Self {
             window,
             tips: child(
@@ -93,14 +96,18 @@ impl Ui {
                 WS_EX_CLIENTEDGE,
                 ERROR_TEXT,
             )?,
-            edit: chat_view::create(window)?,
+            edit: {
+                let view = chat_view::create(window)?;
+                end = chat_view::end_button(view)?;
+                view
+            },
             copy: button(w!("Sao chép"), COPY)?,
             txt: button(w!("Xuất TXT"), TXT)?,
             srt: button(w!("Xuất SRT"), SRT)?,
             subtitles: button(w!("Phụ đề tách rời"), SUBTITLES)?,
             start: button(w!("Chép lời"), START)?,
             stop: button(w!("Dừng"), STOP)?,
-            end: button(w!("Về cuối bản chép (End)"), END)?,
+            end,
             font: HFONT::default(),
             font_height: 0,
             text_scale: 100,

@@ -91,6 +91,8 @@ struct View {
     wheel: i32,
     empty: (&'static str, &'static str),
     buffer: Buffer,
+    #[cfg(debug_assertions)]
+    resize_log: Option<std::fs::File>,
 }
 
 impl Drop for View {
@@ -263,10 +265,10 @@ pub(super) fn create(parent: HWND) -> windows::core::Result<HWND> {
             return Err(windows::core::Error::from_thread());
         }
         CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WS_EX_CONTROLPARENT,
             CLASS,
             w!("Bản chép"),
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP,
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | WS_CLIPCHILDREN,
             0,
             0,
             0,
@@ -276,6 +278,60 @@ pub(super) fn create(parent: HWND) -> windows::core::Result<HWND> {
             Some(instance),
             None,
         )
+    }
+}
+
+pub(super) fn end_button(parent: HWND) -> windows::core::Result<HWND> {
+    // SAFETY: the transcript and button share the main UI thread. A child of
+    // the transcript is clipped to its viewport and paints above its bubbles.
+    unsafe {
+        let button = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Về cuối bản chép (End)"),
+            WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            Some(HMENU(END as _)),
+            None,
+            None,
+        )?;
+        chrome::install(button)?;
+        Ok(button)
+    }
+}
+
+pub(super) fn place_end(view: HWND, button: HWND, side: i32, inset: i32) {
+    // SAFETY: the window owns the region only when SetWindowRgn succeeds.
+    unsafe {
+        let mut rect = RECT::default();
+        let _ = GetClientRect(button, &mut rect);
+        if rect.right != side || rect.bottom != side {
+            let region = CreateEllipticRgn(0, 0, side, side);
+            if !region.0.is_null() && SetWindowRgn(button, Some(region), false) == 0 {
+                let _ = DeleteObject(region.into());
+            }
+        }
+        let _ = GetClientRect(view, &mut rect);
+        let _ = MoveWindow(
+            button,
+            (rect.right - side) / 2,
+            (rect.bottom - inset - side).max(0),
+            side,
+            side,
+            false,
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn fixture_log(hwnd: HWND, file: std::fs::File) {
+    // SAFETY: the fixture initializer runs on the UI thread after creation.
+    unsafe {
+        (*state(hwnd)).resize_log = Some(file);
     }
 }
 
@@ -390,6 +446,9 @@ pub(super) fn layout(hwnd: HWND, font: HFONT, dpi: i32) {
         let v = &mut *state(hwnd);
         let anchor = v.anchor();
         let measure_all = (v.width, v.dpi, v.font) != (rect.right, dpi, font);
+        #[cfg(debug_assertions)]
+        let started =
+            (measure_all && v.resize_log.is_some()).then(|| (v.width, std::time::Instant::now()));
         v.width = rect.right;
         v.height = rect.bottom;
         v.dpi = dpi;
@@ -442,6 +501,17 @@ pub(super) fn layout(hwnd: HWND, font: HFONT, dpi: i32) {
             ReleaseDC(Some(hwnd), dc);
         }
         v.restore(anchor);
+        #[cfg(debug_assertions)]
+        if let Some(((from, start), log)) = started.zip(v.resize_log.as_mut()) {
+            use std::io::Write;
+            let count = v.committed;
+            let width = v.width;
+            let micros = start.elapsed().as_micros();
+            let _ = writeln!(
+                log,
+                "cues={count} dpi={dpi} width_before={from} width_after={width} reflow_us={micros}"
+            );
+        }
         redraw(hwnd);
     }
 }
@@ -770,6 +840,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_ERASEBKGND => return LRESULT(1),
+            WM_DRAWITEM if wp.0 == END => {
+                chrome::draw(&*(lp.0 as *const DRAWITEMSTRUCT));
+            }
+            WM_COMMAND if command(wp.0) == Some(END) => {
+                if let Ok(parent) = GetParent(hwnd) {
+                    let _ = PostMessageW(Some(parent), WM_COMMAND, wp, LPARAM(0));
+                }
+            }
             WM_GETDLGCODE => return LRESULT(DLGC_WANTARROWS as isize),
             WM_PAINT => paint(hwnd),
             WM_SETFOCUS | WM_KILLFOCUS => {

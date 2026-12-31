@@ -57,6 +57,8 @@ thread_local! {
     // while an action owns &mut Ui, so drain only from the outer loop.
     static PENDING: RefCell<VecDeque<Pending>> = const { RefCell::new(VecDeque::new()) };
     static MIN_TRACK: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    static SIZING: Cell<bool> = const { Cell::new(false) };
+    static LAYOUT_PENDING: Cell<bool> = const { Cell::new(false) };
     static COLORS: RefCell<HashMap<usize, (Kind, Kind)>> = RefCell::new(HashMap::new());
     static BANNER: Cell<(usize, Kind)> = const { Cell::new((0, Kind::Neutral)) };
 }
@@ -218,8 +220,17 @@ fn start() -> windows::core::Result<()> {
         }
         ui.initial_tab();
         #[cfg(debug_assertions)]
-        if std::env::var_os("MEETING_TRANSCRIBER_CHAT_FIXTURE").is_some() {
-            ui.chat_fixture();
+        if let Some(kind) = std::env::var_os("MEETING_TRANSCRIBER_CHAT_FIXTURE") {
+            if let Some(path) = std::env::var_os("MEETING_TRANSCRIBER_CHAT_RESIZE_LOG") {
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                {
+                    chat_view::fixture_log(ui.edit, file);
+                }
+            }
+            ui.chat_fixture(kind == "typical");
         }
         let _ = ShowWindow(window, SW_SHOW);
         let _ = UpdateWindow(window);
@@ -286,11 +297,20 @@ impl Ui {
     }
 
     #[cfg(debug_assertions)]
-    fn chat_fixture(&mut self) {
+    fn chat_fixture(&mut self, typical: bool) {
         self.set_tab(Tab::Live);
         self.chat_tab = Tab::Live;
-        self.cues = (0..5_000).map(|n| {
-            let body = if n % 17 == 0 {
+        let count = if typical { 600 } else { 5_000 };
+        let phrases = [
+            "Tôi đã kiểm tra số liệu. Mình có thể gửi bản cập nhật trước trưa.",
+            "Cần xác nhận lại hai mục trong tài liệu.",
+            "Được, tôi sẽ hỏi nhóm phụ trách rồi báo lại ở cuộc họp sau.",
+            "Vâng, thống nhất như vậy.",
+        ];
+        self.cues = (0..count).map(|n| {
+                let body = if typical {
+                    phrases[(n / 3 % phrases.len() as u64) as usize].to_owned()
+                } else if n % 17 == 0 {
                 "Một đoạn văn bản dài để thử xuống dòng, đổi kích thước và cuộn theo từng điểm ảnh. ".repeat(30)
             } else {
                 format!("Dòng thử số {} · Không mở thiết bị âm thanh.", n+1)
@@ -356,6 +376,12 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 return DefWindowProcW(window, msg, wp, lp);
             }
             WM_COMMAND => {
+                let id = wp.0 & 0xffff;
+                if lp.0 != 0 && (id == SOURCE || id == LANGUAGE) && wp.0 >> 16 == 1 {
+                    // The popup commits a selection through the parent, not
+                    // necessarily through a key or mouse message on the combo.
+                    let _ = InvalidateRect(Some(HWND(lp.0 as _)), None, false);
+                }
                 if let Some(id) = command(wp.0) {
                     enqueue(Pending::Action(id));
                 }
@@ -363,7 +389,21 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             WM_DROPFILES => {
                 enqueue(Pending::Drop(dialogs::dropped(HDROP(wp.0 as _))));
             }
-            WM_CLOSE | WM_SIZE | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_DPICHANGED => {
+            WM_ENTERSIZEMOVE => SIZING.set(true),
+            WM_EXITSIZEMOVE => {
+                SIZING.set(false);
+                if !LAYOUT_PENDING.replace(true) {
+                    enqueue(Pending::Action(WM_SIZE as usize));
+                }
+            }
+            WM_SIZE => {
+                // A size/move modal loop can post many events. Keep the old
+                // layout until release and only reflow once at the final width.
+                if !SIZING.get() && !LAYOUT_PENDING.replace(true) {
+                    enqueue(Pending::Action(WM_SIZE as usize));
+                }
+            }
+            WM_CLOSE | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_DPICHANGED => {
                 if msg == WM_DPICHANGED {
                     MIN_TRACK.set((0, 0));
                     let rect = &*(lp.0 as *const RECT);
@@ -389,6 +429,8 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             WM_DESTROY => {
                 PENDING.with(|queue| queue.borrow_mut().clear());
                 MIN_TRACK.set((0, 0));
+                SIZING.set(false);
+                LAYOUT_PENDING.set(false);
                 PostQuitMessage(0);
             }
             _ => return DefWindowProcW(window, msg, wp, lp),
