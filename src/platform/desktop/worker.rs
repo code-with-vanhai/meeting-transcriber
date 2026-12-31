@@ -135,10 +135,11 @@ pub(super) fn run(
         }
         Ok(())
     })();
+    let error = result.as_ref().err();
     diagnostics::event(
         log_id,
         format_args!(
-            "event=file_result decoded_ms={} status={} error_code={}",
+            "event=file_result decoded_ms={} status={} error_code={} error_kind={}",
             ms(samples),
             if result.is_err() {
                 "error"
@@ -147,7 +148,8 @@ pub(super) fn run(
             } else {
                 "ok"
             },
-            result.as_ref().err().map_or(0, diagnostics::error_code)
+            error.map_or(0, diagnostics::error_code),
+            diagnostics::error_kind(error)
         ),
     );
     let _ = tx.send(Event::Finished(

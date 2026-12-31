@@ -1,5 +1,5 @@
 //! Best-effort local diagnostics. Only the detached writer touches the log files.
-use crate::core::diagnostics::{expired, line, offer, Day};
+use crate::core::diagnostics::{expired, line, offer, Day, Recovery};
 pub(super) use crate::core::diagnostics::{Changes, Field};
 use std::{
     fmt,
@@ -13,7 +13,7 @@ use std::{
         Mutex,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
@@ -77,13 +77,23 @@ pub(super) fn error_code(error: &io::Error) -> i32 {
         .unwrap_or(0)
 }
 
+pub(super) fn error_kind(error: Option<&io::Error>) -> impl fmt::Display {
+    let kind = error.map(io::Error::kind);
+    std::fmt::from_fn(move |f| match kind {
+        Some(kind) => write!(f, "{kind:?}"),
+        None => f.write_str("none"),
+    })
+}
+
 pub(super) fn start() -> Receiver<()> {
     let (tx, rx) = mpsc::sync_channel(256);
     let (complete, done) = mpsc::channel();
+    // Publish before a failing startup can clear the sender.
+    let mut slot = sender();
     if thread::Builder::new()
         .name("daily-diagnostics".into())
         .spawn(move || {
-            let result = Writer::open().and_then(|mut writer| {
+            let result = Writer::open().map(|mut writer| {
                 let mut version = OSVERSIONINFOW {
                     dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
                     ..Default::default()
@@ -94,7 +104,7 @@ pub(super) fn start() -> Receiver<()> {
                 } else {
                     0
                 };
-                writer.append(Entry {
+                let first = Entry {
                     at: SystemTime::now(),
                     session: 0,
                     body: format!(
@@ -102,20 +112,29 @@ pub(super) fn start() -> Receiver<()> {
                         env!("CARGO_PKG_VERSION"),
                         option_env!("MT_BUILD_COMMIT").unwrap_or("unknown")
                     ),
-                })?;
-                while let Ok(entry) = rx.recv() {
-                    writer.append(entry)?;
+                };
+                let mut recovery = Recovery::default();
+                for entry in std::iter::once(first).chain(rx) {
+                    if recovery.write(Instant::now(), &DROPPED, |lost| {
+                        let result = writer.append(entry, lost);
+                        if result.is_err() {
+                            writer.file = None;
+                        }
+                        result
+                    }) {
+                        FAILED.store(true, Relaxed);
+                    }
                 }
-                Ok(())
             });
             if result.is_err() {
+                sender().take();
                 FAILED.store(true, Relaxed);
             }
             let _ = complete.send(());
         })
         .is_ok()
     {
-        *sender() = Some(tx);
+        *slot = Some(tx);
     } else {
         FAILED.store(true, Relaxed);
     }
@@ -166,33 +185,37 @@ impl Writer {
                 .unwrap_or_default()
                 .as_millis()
         );
+        let file = Self::open_day(&folder, today)?;
         Ok(Self {
             folder,
             _guard: guard,
             instance,
-            file: None,
+            file: Some((today, file)),
         })
     }
 
-    fn append(&mut self, entry: Entry) -> io::Result<()> {
+    fn open_day(folder: &Path, day: Day) -> io::Result<File> {
+        // FILE_APPEND_DATA without FILE_WRITE_DATA makes positioning atomic across instances.
+        let file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .access_mode(0x84)
+            .share_mode(7)
+            .custom_flags(OPEN_REPARSE)
+            .open(folder.join(format!("{day}.log")))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.file_attributes() & REPARSE != 0 {
+            return Err(io::Error::other("invalid log file"));
+        }
+        Ok(file)
+    }
+
+    fn append(&mut self, entry: Entry, dropped: u64) -> io::Result<()> {
         let (day, stamp) = local_time(entry.at)?;
         if self.file.as_ref().is_none_or(|(open, _)| *open != day) {
-            // FILE_APPEND_DATA without FILE_WRITE_DATA makes positioning atomic across instances.
-            let file = OpenOptions::new()
-                .append(true)
-                .create(true)
-                .access_mode(0x84)
-                .share_mode(7)
-                .custom_flags(OPEN_REPARSE)
-                .open(self.folder.join(format!("{day}.log")))?;
-            let meta = file.metadata()?;
-            if !meta.is_file() || meta.file_attributes() & REPARSE != 0 {
-                return Err(io::Error::other("invalid log file"));
-            }
-            self.file = Some((day, file));
+            self.file = Some((day, Self::open_day(&self.folder, day)?));
         }
         if let Some((_, file)) = &mut self.file {
-            let dropped = DROPPED.swap(0, Relaxed);
             let body = if dropped == 0 {
                 entry.body
             } else {

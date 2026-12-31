@@ -107,6 +107,7 @@ flowchart LR
 ### Diagnostic logs
 
 The desktop app appends local diagnostics to `logs/YYYY-MM-DD.log` beside the executable, by local calendar day. Logs include job status, device names, timing and errors, but never audio, transcript text, meeting or participant names, or input/output paths. Nothing is uploaded. On startup, the app removes dated logs older than 30 days. You can safely delete these logs; transcription and recordings are unaffected.
+Check the log before sharing it: it contains speaker and microphone device names, which may include personal names.
 
 ## Keyboard shortcuts
 

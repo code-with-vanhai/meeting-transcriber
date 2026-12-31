@@ -193,9 +193,7 @@ impl Ui {
                 place(self.label, dip(8), y + row / 4, width - open - gap, line);
                 place(self.open, width - open, y, open, row);
                 y += row + gap;
-                if running {
-                    place(self.progress, 0, y + line + gap, width, dip(8));
-                } else {
+                if !running {
                     place(
                         self.language_label,
                         dip(8),
@@ -209,7 +207,8 @@ impl Ui {
             }
             let bar_top = (rect.bottom - bar_height).max(0);
             if banner {
-                let progress_status = !live && running && self.banner.kind == Kind::Neutral;
+                let progress_status =
+                    !live && running && self.banner.kind == Kind::Neutral && !self.log_notice;
                 let show_detail_inline = detail && !progress_status;
                 let detail_width = (dip(76) * self.text_scale / 100).min(width / 3);
                 let text_width = if show_detail_inline {
@@ -222,7 +221,7 @@ impl Ui {
                     line
                 } else {
                     self.wrapped_height(
-                        &self.banner.text,
+                        &self.banner_text(),
                         text_width - 2 * inset,
                         line.max(self.run_line_height),
                     )
@@ -251,7 +250,8 @@ impl Ui {
                     );
                 }
                 y += paragraph + if progress_status { 0 } else { dip(6) };
-                if progress_status {
+                if !live && running {
+                    place(self.progress, 0, y + gap, width, dip(8));
                     y += gap + dip(8);
                 }
                 if actions > 0 {

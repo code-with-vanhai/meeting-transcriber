@@ -294,7 +294,10 @@ fn recognize(
             }
             if started.elapsed() >= MAX_SESSION {
                 diagnostics::event(log_id, format_args!("event=live_limit reason=max_duration"));
-                break Err(io::Error::other("Đã đạt giới hạn 8 giờ cho một phiên."));
+                break Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Đã đạt giới hạn 8 giờ cho một phiên.",
+                ));
             }
             if speaker.is_finished() {
                 ended = true;
@@ -521,7 +524,8 @@ impl Live<'_> {
             gaps,
         });
         if self.bytes >= MAX_TEXT_BYTES {
-            return Err(io::Error::other(
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
                 "Bản chép đã đạt giới hạn dung lượng của phiên.",
             ));
         }

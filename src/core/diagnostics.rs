@@ -1,9 +1,11 @@
 use std::{
-    fmt,
+    borrow::Cow,
+    fmt, io,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         mpsc::{SyncSender, TrySendError},
     },
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,13 +85,72 @@ pub(crate) fn expired(name: &str, today: Day) -> bool {
     .is_some_and(|day| today.ordinal() - day.ordinal() > 30)
 }
 
+pub(crate) fn base_banner_visible(file: bool, running: bool, neutral: bool, extras: bool) -> bool {
+    !neutral || if file { running } else { extras }
+}
+
+pub(crate) fn banner_text(text: &str, visible: bool, log_notice: bool) -> Cow<'_, str> {
+    const NOTICE: &str = "Không lưu được nhật ký chẩn đoán. App vẫn hoạt động.";
+    if !log_notice {
+        Cow::Borrowed(text)
+    } else if !visible || text.is_empty() {
+        Cow::Borrowed(NOTICE)
+    } else {
+        Cow::Owned(format!("{text}\n{NOTICE}"))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Recovery {
+    retry_at: Option<Instant>,
+    notified: bool,
+}
+
+impl Recovery {
+    pub fn write(
+        &mut self,
+        now: Instant,
+        dropped: &AtomicU64,
+        append: impl FnOnce(u64) -> io::Result<()>,
+    ) -> bool {
+        if self.retry_at.is_some_and(|retry| now < retry) {
+            dropped.fetch_add(1, Relaxed);
+            return false;
+        }
+        let lost = dropped.swap(0, Relaxed);
+        if append(lost).is_ok() {
+            self.retry_at = None;
+            return false;
+        }
+        dropped.fetch_add(lost + 1, Relaxed);
+        self.retry_at = Some(Instant::now().max(now) + Duration::from_secs(5));
+        !std::mem::replace(&mut self.notified, true)
+    }
+}
+
+fn path_like(value: &str) -> bool {
+    let value = value.trim();
+    if value.contains('\\') || value.starts_with('/') || value.contains(":/") {
+        return true;
+    }
+    let Some((left, right)) = value.split_once('/') else {
+        return false;
+    };
+    if right.contains('/') || left == "." || left == ".." {
+        return true;
+    }
+    let channel_pair = left.ends_with(|c: char| c.is_ascii_digit())
+        && right.starts_with(|c: char| c.is_ascii_digit());
+    !(channel_pair || left.ends_with(' ') && right.starts_with(' '))
+}
+
 pub(crate) struct Field<'a>(pub &'a str);
 impl fmt::Display for Field<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use fmt::Write;
         f.write_char('"')?;
         // Device names are the only free-text input. Redact path-like values.
-        let value = if self.0.contains(['\\', '/']) {
+        let value = if path_like(self.0) {
             "[redacted]"
         } else {
             self.0
@@ -155,6 +216,17 @@ mod tests {
         assert_eq!(sample.lines().count(), 1);
         assert!(sample.contains("name=\"Mic\\u{a}\\\"USB\\\"\\u{9}\""));
         assert_eq!(Field("C:\\Users\\private").to_string(), "\"[redacted]\"");
+        for path in [
+            "/home/private",
+            "C:/private",
+            "relative/private",
+            "../private",
+        ] {
+            assert_eq!(Field(path).to_string(), "\"[redacted]\"");
+        }
+        for name in ["Audio Interface (Ch 1/2)", "USB-C / 3.5mm"] {
+            assert_eq!(Field(name).to_string(), format!("\"{name}\""));
+        }
         print!(
             "{}",
             line(
@@ -175,6 +247,64 @@ mod tests {
             )
         );
     }
+    #[test]
+    fn notice_preserves_visible_messages_and_replaces_hidden_placeholders() {
+        // File idle, Live idle, Live running with/without recording, File running.
+        for (file, running, extras, neutral_visible) in [
+            (true, false, false, false),
+            (false, false, false, false),
+            (false, true, false, false),
+            (false, true, true, true),
+            (true, true, false, true),
+        ] {
+            for (text, neutral) in [
+                ("Neutral", true),
+                ("Warning", false),
+                ("Error", false),
+                ("Success", false),
+            ] {
+                let visible = base_banner_visible(file, running, neutral, extras);
+                assert_eq!(visible, !neutral || neutral_visible);
+                let with_notice = banner_text(text, visible, true);
+                assert!(with_notice.ends_with("App vẫn hoạt động."));
+                assert_eq!(with_notice.lines().next() == Some(text), visible);
+                assert_eq!(banner_text(text, visible, false), text);
+            }
+        }
+    }
+
+    #[test]
+    fn sink_recovers_after_rollover_or_write_failure_without_losing_drop_count() {
+        let start = Instant::now();
+        let dropped = AtomicU64::new(2);
+        let mut recovery = Recovery::default();
+        let mut rows = Vec::new();
+        assert!(recovery.write(start, &dropped, |lost| {
+            assert_eq!(lost, 2);
+            Err(io::ErrorKind::PermissionDenied.into())
+        }));
+        assert!(
+            !recovery.write(start + Duration::from_secs(1), &dropped, |_| {
+                panic!("must drain without touching the sink during cooldown")
+            })
+        );
+        let retry = start + Duration::from_secs(6);
+        assert!(!recovery.write(retry, &dropped, |lost| {
+            assert_eq!(lost, 4);
+            Err(io::ErrorKind::WriteZero.into())
+        }));
+        let recovered = retry + Duration::from_secs(6);
+        assert!(!recovery.write(recovered, &dropped, |lost| {
+            rows.push(lost);
+            Ok(())
+        }));
+        assert!(!recovery.write(recovered, &dropped, |lost| {
+            rows.push(lost);
+            Ok(())
+        }));
+        assert_eq!(rows, [5, 0]);
+    }
+
     #[test]
     fn bounded_queue_and_state_changes() {
         let mut changes = Changes::default();

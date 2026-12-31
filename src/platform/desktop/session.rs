@@ -152,7 +152,7 @@ impl Ui {
                         *duration = total;
                     }
                     if !stopping {
-                        self.status("Đang đọc và chép âm thanh…");
+                        self.file_progress_banner("Đang đọc và chép âm thanh…");
                         self.bar(total.map(|_| 0));
                     }
                 }
@@ -210,7 +210,7 @@ impl Ui {
             }
             if let Some(total) = total {
                 let percent = (u128::from(elapsed) * 100 / u128::from(total)).min(99) as usize;
-                self.status(&format!(
+                self.file_progress_banner(&format!(
                     "Đang chép: {percent}% · {} / {}",
                     clock(elapsed),
                     clock(total)
@@ -220,7 +220,7 @@ impl Ui {
                     send(self.progress, PBM_SETPOS, percent, 0);
                 }
             } else {
-                self.status(&format!(
+                self.file_progress_banner(&format!(
                     "Đã xử lý {} · không rõ tổng thời lượng",
                     clock(elapsed)
                 ));
@@ -255,10 +255,12 @@ impl Ui {
             } else {
                 "completed"
             };
-            let error = result.as_ref().err().map_or(0, diagnostics::error_code);
+            let error = result.as_ref().err();
+            let code = error.map_or(0, diagnostics::error_code);
+            let kind = diagnostics::error_kind(error);
             diagnostics::event(
                 job.log_id,
-                format_args!("event=job_stop reason={reason} error_code={error}"),
+                format_args!("event=job_stop reason={reason} error_code={code} error_kind={kind}"),
             );
         }
         let live = matches!(self.job.as_ref().map(|j| &j.mode), Some(Mode::Live { .. }));
@@ -354,7 +356,23 @@ impl Ui {
         });
     }
 
+    pub(super) fn banner_text(&self) -> std::borrow::Cow<'_, str> {
+        crate::core::diagnostics::banner_text(
+            &self.banner.text,
+            self.base_banner_visible(),
+            self.log_notice,
+        )
+    }
+
+    fn file_progress_banner(&mut self, text: &str) {
+        self.update_banner(Banner::plain(text), true);
+    }
+
     pub(super) fn apply_banner(&mut self, banner: Banner) {
+        self.update_banner(banner, false);
+    }
+
+    fn update_banner(&mut self, banner: Banner, keep_log_notice: bool) {
         if self.banner.text != banner.text || self.banner.kind != banner.kind {
             let level = match banner.kind {
                 Kind::Warning => Some("warning"),
@@ -373,7 +391,9 @@ impl Ui {
             }
         }
         let visible = self.banner_visible();
-        let relayout = self.banner.text != banner.text
+        let notice_cleared = !keep_log_notice && std::mem::take(&mut self.log_notice);
+        let relayout = notice_cleared
+            || self.banner.text != banner.text
             || self.banner.kind != banner.kind
             || self.banner.detail.is_some() != banner.detail.is_some()
             || self.banner.actions.map(|a| a.map(|x| x.0 as u8))
@@ -382,8 +402,7 @@ impl Ui {
             self.expanded = false;
         }
         self.banner = banner;
-        let title = self.banner.text.clone();
-        set(self.status, &title);
+        set(self.status, &self.banner_text());
         if let Some(detail) = &self.banner.detail {
             set(self.error_text, detail);
         }

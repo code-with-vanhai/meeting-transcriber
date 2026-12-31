@@ -226,14 +226,10 @@ impl Ui {
     pub(super) fn tick(&mut self) {
         self.poll();
         if diagnostics::take_failure() {
-            let mut banner = self.banner.clone();
-            if !banner.text.is_empty() {
-                banner.text.push('\n');
-            }
-            banner
-                .text
-                .push_str("Không lưu được nhật ký chẩn đoán. App vẫn hoạt động.");
-            self.apply_banner(banner);
+            self.log_notice = true;
+            set(self.status, &self.banner_text());
+            self.controls();
+            self.layout(false);
         }
         self.clock_tick();
         self.scroll_button();

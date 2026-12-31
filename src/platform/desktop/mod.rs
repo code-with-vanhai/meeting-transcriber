@@ -157,6 +157,7 @@ pub(super) struct Ui {
     unsaved: bool,
     closing: bool,
     banner: Banner,
+    log_notice: bool,
     expanded: bool,
     sub: HWND,
     live: live::Live,

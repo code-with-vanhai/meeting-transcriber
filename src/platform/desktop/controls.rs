@@ -126,6 +126,7 @@ impl Ui {
             unsaved: false,
             closing: false,
             banner: Banner::plain("Chọn tệp để bắt đầu."),
+            log_notice: false,
             expanded: false,
             sub: HWND::default(),
             live: live::Live::default(),
@@ -293,12 +294,16 @@ impl Ui {
     }
 
     pub(super) fn banner_visible(&self) -> bool {
-        if self.tab == Tab::File {
-            return self.job.is_some() || self.banner.kind != Kind::Neutral;
-        }
-        self.banner.kind != Kind::Neutral
-            || self.banner.detail.is_some()
-            || self.banner.actions.iter().any(Option::is_some)
+        self.log_notice || self.base_banner_visible()
+    }
+
+    pub(super) fn base_banner_visible(&self) -> bool {
+        crate::core::diagnostics::base_banner_visible(
+            self.tab == Tab::File,
+            self.job.is_some(),
+            self.banner.kind == Kind::Neutral,
+            self.banner.detail.is_some() || self.banner.actions.iter().any(Option::is_some),
+        )
     }
 
     pub(super) fn scroll_button(&self) {

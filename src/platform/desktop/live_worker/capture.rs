@@ -27,7 +27,10 @@ const MIC_PENDING_SAMPLES: usize = (MIC_SILENCE_GUARD * RECORD_RATE as u64 / 10_
 const MIC_PENDING_PACKETS: usize = 1024;
 
 fn overload() -> io::Error {
-    io::Error::other("Bộ chép không theo kịp âm thanh; bộ đệm đã đầy.")
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "Bộ chép không theo kịp âm thanh; bộ đệm đã đầy.",
+    )
 }
 
 pub(super) struct Packet {
