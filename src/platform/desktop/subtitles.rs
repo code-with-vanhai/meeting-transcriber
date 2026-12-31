@@ -5,12 +5,12 @@ use std::io;
 use windows::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            BeginPaint, CreateFontIndirectW, DeleteObject, DrawTextW, EndPaint, FillRect,
-            GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode,
-            SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC,
-            HFONT, MONITOR_DEFAULTTONULL, PAINTSTRUCT, TRANSPARENT,
+            BeginPaint, CreateFontIndirectW, DeleteObject, EndPaint, FillRect, IntersectClipRect,
+            InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, DT_CALCRECT,
+            DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HDC, HFONT,
+            MONITOR_DEFAULTTONULL, PAINTSTRUCT, TRANSPARENT,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::*, WindowsAndMessaging::*},
@@ -122,6 +122,10 @@ pub(super) fn open(owner: HWND, lines: [&str; 2], partial: &str) -> io::Result<H
         .map_err(io::Error::other)?;
         sub(window).pin = pin;
         pin_position(window);
+        #[cfg(feature = "chat-fixture")]
+        if std::env::var_os("MEETING_TRANSCRIBER_CHAT_FIXTURE").is_some() {
+            SetTimer(Some(window), 3, 250, None);
+        }
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         Ok(window)
     }
@@ -175,8 +179,10 @@ pub(super) fn text(window: HWND, lines: [&str; 2], partial: &str) {
         let sub = sub(window);
         sub.lines[0] = lines[0].into();
         sub.lines[1] = lines[1].into();
-        sub.partial = partial.into();
-        let _ = InvalidateRect(Some(window), None, true);
+        if sub.partial != partial {
+            sub.partial = partial.into();
+        }
+        let _ = InvalidateRect(Some(window), None, false);
     }
 }
 
@@ -300,7 +306,7 @@ unsafe fn pin_position(window: HWND) {
         let _ = GetClientRect(window, &mut rect);
         let size = 28 * dpi / 96;
         let margin = 8 * dpi / 96;
-        let _ = MoveWindow(pin, rect.right - size - margin, margin, size, size, true);
+        super::chat_view::place_circle(pin, rect.right - size - margin, margin, size);
     }
 }
 
@@ -321,49 +327,46 @@ unsafe fn paint(window: HWND) {
         rect.left += 2 * inset;
         rect.right -= 6 * inset;
         rect.top += inset;
-        let block = ((rect.bottom - rect.top - inset) / 3).max(1);
+        rect.bottom -= inset;
+        IntersectClipRect(hdc, rect.left, rect.top, rect.right, rect.bottom);
+        let wrap = DT_WORDBREAK | DT_NOPREFIX;
         let lines = [
             (sub.lines[0].as_str(), Kind::Dim, sub.font),
             (sub.lines[1].as_str(), Kind::Neutral, sub.bold),
             (sub.partial.as_str(), Kind::Partial, sub.italic),
         ];
-        for (text, kind, font) in lines {
-            let bottom = rect.top + block;
-            if !text.is_empty() {
-                let mut area = RECT { bottom, ..rect };
-                let text = if let Some(body) = text.strip_prefix("Tôi: ") {
-                    SelectObject(hdc, sub.bold.into());
-                    SetTextColor(
-                        hdc,
-                        windows::Win32::Foundation::COLORREF(super::chrome::palette().accent),
-                    );
-                    super::chat_view::draw_text(
-                        hdc,
-                        w!("Tôi: ").as_wide(),
-                        &mut area,
-                        DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                    );
-                    let mut extent = SIZE::default();
-                    let _ = GetTextExtentPoint32W(hdc, w!("Tôi: ").as_wide(), &mut extent);
-                    area.left += extent.cx;
-                    body
-                } else {
-                    text
-                };
-                SelectObject(hdc, font.into());
-                SetTextColor(
-                    hdc,
-                    windows::Win32::Foundation::COLORREF(super::theme::text_color(kind)),
-                );
-                let mut data = wide(text);
-                DrawTextW(
-                    hdc,
-                    &mut data,
-                    &mut area,
-                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
+        let mut bottom = rect.bottom;
+        for (text, kind, font) in lines.into_iter().rev() {
+            if text.is_empty() {
+                continue;
             }
-            rect.top = bottom;
+            if bottom <= rect.top {
+                break;
+            }
+            SelectObject(hdc, font.into());
+            SetTextColor(
+                hdc,
+                windows::Win32::Foundation::COLORREF(super::theme::text_color(kind)),
+            );
+            let data = wide(text);
+            let mut measured = RECT {
+                top: 0,
+                bottom: 0,
+                ..rect
+            };
+            super::chat_view::draw_text(hdc, &data, &mut measured, wrap | DT_CALCRECT);
+            let top = bottom - measured.bottom;
+            super::chat_view::draw_text(
+                hdc,
+                &data,
+                &mut RECT {
+                    top,
+                    bottom,
+                    ..rect
+                },
+                wrap,
+            );
+            bottom = top - inset / 2;
         }
         SelectObject(hdc, old);
         let _ = EndPaint(window, &ps);
@@ -397,6 +400,19 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             WM_PAINT => {
                 paint(window);
+                LRESULT(0)
+            }
+            #[cfg(feature = "chat-fixture")]
+            WM_TIMER if wp.0 == 3 => {
+                let partial = &mut sub(window).partial;
+                if partial.len() >= 1600 {
+                    partial.clear();
+                }
+                if partial.is_empty() {
+                    partial.push_str("Tôi: ");
+                }
+                partial.push_str("Câu đang chép tiếp tục dài thêm. ");
+                let _ = InvalidateRect(Some(window), None, false);
                 LRESULT(0)
             }
             WM_SIZE => {

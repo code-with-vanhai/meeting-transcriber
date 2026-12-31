@@ -20,6 +20,7 @@ struct Line {
 }
 
 struct Run {
+    measured: bool,
     source: Source,
     lines: Vec<Line>,
     height: i32,
@@ -215,8 +216,10 @@ impl View {
             )
         }) {
             run.lines.push(line);
+            run.measured &= !defer;
         } else {
             self.runs.push(Run {
+                measured: !defer,
                 source,
                 lines: vec![line],
                 height: 0,
@@ -318,6 +321,20 @@ pub(super) fn end_button(parent: HWND) -> windows::core::Result<HWND> {
 }
 
 pub(super) fn place_end(view: HWND, button: HWND, side: i32, inset: i32) {
+    // SAFETY: the viewport is owned by this UI thread.
+    unsafe {
+        let mut rect = RECT::default();
+        let _ = GetClientRect(view, &mut rect);
+        place_circle(
+            button,
+            (rect.right - side) / 2,
+            (rect.bottom - inset - side).max(0),
+            side,
+        );
+    }
+}
+
+pub(super) fn place_circle(button: HWND, x: i32, y: i32, side: i32) {
     // SAFETY: the window owns the region only when SetWindowRgn succeeds.
     unsafe {
         let mut rect = RECT::default();
@@ -328,15 +345,7 @@ pub(super) fn place_end(view: HWND, button: HWND, side: i32, inset: i32) {
                 let _ = DeleteObject(region.into());
             }
         }
-        let _ = GetClientRect(view, &mut rect);
-        let _ = MoveWindow(
-            button,
-            (rect.right - side) / 2,
-            (rect.bottom - inset - side).max(0),
-            side,
-            side,
-            false,
-        );
+        let _ = MoveWindow(button, x, y, side, side, false);
     }
 }
 
@@ -451,6 +460,10 @@ pub(super) fn update(
         v.restore(anchor);
         if v.pending.is_some() {
             SetTimer(Some(hwnd), 2, 15, None);
+            if defer && !SIZING.get() {
+                reflow_slice(hwnd);
+                return;
+            }
         }
         redraw(hwnd);
     }
@@ -496,11 +509,18 @@ pub(super) fn layout(hwnd: HWND, font: HFONT, dpi: i32) {
             ReleaseDC(Some(hwnd), dc);
             if !v.runs.is_empty() {
                 v.pending = Some(0);
+                for run in &mut v.runs {
+                    run.measured = false;
+                }
                 SetTimer(Some(hwnd), 2, 15, None);
             }
         }
         v.restore(anchor);
-        redraw(hwnd);
+        if measure_all && v.pending.is_some() && !SIZING.get() {
+            reflow_slice(hwnd);
+        } else {
+            redraw(hwnd);
+        }
     }
 }
 
@@ -520,9 +540,15 @@ unsafe fn reflow_slice(hwnd: HWND) {
         let label = v.line_height + v.d(17);
         let gap = v.d(4);
         let tail = v.d(12);
-        let mut next = first;
-        // Leave the message pump available for input and capture delivery.
-        for run in v.runs[first..].iter_mut().take(32) {
+        let visible = chat::visible(&v.ends, v.y, v.y + v.height);
+        let mut count = 0;
+        // Prioritize the viewport every slice, including after a scroll.
+        for i in visible.chain(first..v.runs.len()) {
+            let run = &mut v.runs[i];
+            if run.measured {
+                continue;
+            }
+            run.measured = true;
             run.height = label;
             if run.source != Source::Event {
                 for line in &mut run.lines {
@@ -532,18 +558,18 @@ unsafe fn reflow_slice(hwnd: HWND) {
                 }
                 run.height += gap * (run.lines.len() as i32 - 1);
             }
-            next += 1;
-            if start.elapsed() >= std::time::Duration::from_millis(8) {
+            count += 1;
+            if count >= 32 || start.elapsed() >= std::time::Duration::from_millis(8) {
                 break;
             }
         }
         ReleaseDC(Some(hwnd), dc);
-        let mut end = chat::top(&v.ends, first);
-        for (run, bottom) in v.runs[first..].iter().zip(&mut v.ends[first..]) {
+        let mut end = 0;
+        for (run, bottom) in v.runs.iter().zip(&mut v.ends) {
             end += run.height + tail;
             *bottom = end;
         }
-        v.pending = (next < v.runs.len()).then_some(next);
+        v.pending = v.runs.iter().position(|run| !run.measured);
         if v.pending.is_none() {
             let _ = KillTimer(Some(hwnd), 2);
         }
@@ -557,9 +583,9 @@ unsafe fn reflow_slice(hwnd: HWND) {
                 v.committed,
                 v.dpi,
                 v.width,
-                next - first,
+                count,
                 start.elapsed().as_micros(),
-                v.runs.len() - next
+                v.runs.iter().filter(|run| !run.measured).count()
             );
         }
         redraw(hwnd);
