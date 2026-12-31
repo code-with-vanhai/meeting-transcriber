@@ -14,7 +14,7 @@ use tinyasr::Event as AsrEvent;
 use super::{load, Event, LiveUpdates};
 use crate::{
     core::{
-        live_delivery::{capture_result, drain_tail, stop_microphone, Update},
+        live_delivery::{capture_result, drain_tail, preserve_tail, stop_microphone, Update},
         live_time::{AudioBudget, Timeline},
         Cue,
     },
@@ -103,23 +103,39 @@ impl<'scope> Channel<'scope> {
         self.queued.queued_ms()
     }
 
-    fn finish(
-        self,
-        feed: &mut Feed<'_>,
-        deadline: Instant,
-        closing: &AtomicBool,
-    ) -> (io::Result<()>, bool) {
-        let capture = self
+    fn join(self) -> Tail<'scope> {
+        let result = self
             .handle
             .join()
             .map_err(|_| io::Error::other("Luồng thu âm dừng bất ngờ."))
             .and_then(|result| result);
+        Tail {
+            inbox: self.inbox,
+            queued: self.queued,
+            result,
+        }
+    }
+}
+
+struct Tail<'a> {
+    inbox: Receiver<Packet>,
+    queued: &'a AudioBudget,
+    result: io::Result<()>,
+}
+
+impl Tail<'_> {
+    fn finish(
+        &self,
+        feed: &mut Feed<'_>,
+        deadline: Instant,
+        closing: &AtomicBool,
+    ) -> (io::Result<()>, bool) {
         let packets = self.inbox.try_iter().inspect(|packet| {
             self.queued.release(packet.samples.len() as u64);
         });
         drain_tail(
             packets,
-            capture,
+            Ok(()),
             || !closing.load(Relaxed) && Instant::now() < deadline,
             |packet| feed.packet(packet),
         )
@@ -378,7 +394,18 @@ fn recognize(
                     mic_off(),
                     feed,
                     |channel, feed| {
-                        channel.finish(feed, Instant::now() + STOP_GRACE, &updates.closing)
+                        let deadline = Instant::now() + STOP_GRACE;
+                        let tail = channel.join();
+                        let (decode, skipped) = tail.finish(
+                            feed,
+                            if tail.result.is_ok() {
+                                deadline
+                            } else {
+                                Instant::now()
+                            },
+                            &updates.closing,
+                        );
+                        (tail.result.and(decode), skipped)
                     },
                     Feed::flush,
                 );
@@ -427,19 +454,19 @@ fn recognize(
         if let Some(mic_stop) = mic {
             mic_stop.store(true, Relaxed);
         }
-        let deadline = Instant::now()
-            + if user_stopped {
-                STOP_GRACE
-            } else {
-                Duration::ZERO
-            };
-        let (speaker_result, speaker_skipped) =
+        let stopped_at = Instant::now();
+        let speaker = speaker.join();
+        let microphone = microphone.map(Channel::join);
+        let mic_capture = microphone.as_ref().map_or(&Ok(()), |tail| &tail.result);
+        let preserve = run.is_ok() && preserve_tail(user_stopped, &[&speaker.result, mic_capture]);
+        let deadline = stopped_at + if preserve { STOP_GRACE } else { Duration::ZERO };
+        let (speaker_decode, speaker_skipped) =
             speaker.finish(&mut speaker_feed, deadline, &updates.closing);
-        let (mic_result, mic_skipped) = match microphone.zip(mic_feed.as_mut()) {
-            Some((channel, feed)) => channel.finish(feed, deadline, &updates.closing),
+        let (mic_decode, mic_skipped) = match microphone.as_ref().zip(mic_feed.as_mut()) {
+            Some((tail, feed)) => tail.finish(feed, deadline, &updates.closing),
             None => (Ok(()), false),
         };
-        let flush = if user_stopped && !updates.closing.load(Relaxed) {
+        let flush = if preserve && !updates.closing.load(Relaxed) {
             let speaker_final = speaker_feed.flush();
             let mic_final = mic_feed.as_mut().map_or(Ok(()), Feed::flush);
             speaker_final.and(mic_final)
@@ -456,7 +483,14 @@ fn recognize(
         };
         cues.extend(take_ready(&mut speaker_feed, mic_feed.as_mut()));
         let result = capture_result(
-            [run, speaker_result, mic_result, flush],
+            [
+                run,
+                speaker.result,
+                microphone.map_or(Ok(()), |tail| tail.result),
+                speaker_decode,
+                mic_decode,
+                flush,
+            ],
             speaker_skipped || mic_skipped,
         );
         (result, user_stopped)

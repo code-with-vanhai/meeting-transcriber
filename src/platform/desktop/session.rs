@@ -259,9 +259,9 @@ impl Ui {
                 "Không chép hết tệp. Kiểm tra chi tiết hoặc chọn tệp khác.",
                 &error.to_string(),
             ),
-            Ok(()) if stopped => self.status("✓ Đã dừng. Phần đã chép được giữ lại."),
+            Ok(()) if stopped => self.success("✓ Đã dừng. Phần đã chép được giữ lại."),
             Ok(()) if self.cues.is_empty() => self.status("Đã xử lý xong; không nhận ra lời nói."),
-            Ok(()) => self.status("✓ Đã chép xong; chưa xuất tệp nào."),
+            Ok(()) => self.success("✓ Đã chép xong; chưa xuất tệp nào."),
         }
     }
 
@@ -373,6 +373,13 @@ impl Ui {
         self.apply_banner(banner);
     }
 
+    pub(super) fn success(&mut self, text: &str) {
+        self.apply_banner(Banner {
+            kind: Kind::Success,
+            ..Banner::plain(text)
+        });
+    }
+
     pub(super) fn apply_banner(&mut self, banner: Banner) {
         let relayout = self.expanded
             || banner.detail.is_some()
@@ -448,7 +455,7 @@ impl Ui {
         match result {
             Ok(()) => {
                 self.unsaved = false;
-                self.status(&format!("✓ Đã xuất {}", path.display()));
+                self.success(&format!("✓ Đã xuất {}", path.display()));
                 true
             }
             Err(error) => {

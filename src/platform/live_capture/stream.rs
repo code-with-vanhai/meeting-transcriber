@@ -67,10 +67,10 @@ pub(super) fn capture(
         }
         None => {
             // SAFETY: The enumerator is live on this COM thread.
-            let endpoint = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+            let endpoint = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) }
                 .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))?;
             let id = super::device_id(&endpoint).map_err(io::Error::other)?;
-            (endpoint, id, eCapture, notify::CONSOLE)
+            (endpoint, id, eCapture, notify::COMMUNICATIONS)
         }
     };
     let shared = Arc::new(Shared {

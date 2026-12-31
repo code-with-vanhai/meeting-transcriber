@@ -110,6 +110,7 @@ enum Aux {
     Refresh,
 }
 
+#[derive(Clone)]
 struct Banner {
     kind: Kind,
     text: String,

@@ -56,7 +56,7 @@ const LIGHT: Palette = Palette {
     neutral: tones(0x00241F1B, 0x00FFFFFF),
     success: tones(0x00386B0F, 0x00EAF4E3),
     warning: tones(0x0000456B, 0x00D1F3FF),
-    error: tones(0x001E26B3, 0x00FBE4E2),
+    error: tones(0x001E26B3, 0x00E2E4FB),
 };
 
 const DARK: Palette = Palette {

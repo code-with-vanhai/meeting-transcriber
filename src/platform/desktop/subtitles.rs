@@ -374,10 +374,19 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 LRESULT(0)
             }
             WM_CONTEXTMENU => {
-                let point = POINT {
+                let mut point = POINT {
                     x: lp.0 as i16 as i32,
                     y: (lp.0 >> 16) as i16 as i32,
                 };
+                if point.x == -1 && point.y == -1 {
+                    let mut rect = RECT::default();
+                    if GetWindowRect(window, &mut rect).is_ok() {
+                        point = POINT {
+                            x: rect.left + (rect.right - rect.left) / 2,
+                            y: rect.top + (rect.bottom - rect.top) / 2,
+                        };
+                    }
+                }
                 menu(window, point);
                 LRESULT(0)
             }

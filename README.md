@@ -44,9 +44,9 @@ never downloads them.
   other calls. Teams is not required. When Teams is active on one distinct
   endpoint the app recommends it; otherwise it recommends the default output.
   You can override the recommendation before recording.
-- The microphone is off by default. Enable it before starting to transcribe it
-  separately. Use headphones to avoid picked-up speaker audio being transcribed
-  again by the microphone.
+- The microphone is off by default. Enable it before starting to transcribe the
+  Windows default communications microphone separately. Use headphones to avoid
+  picked-up speaker audio being transcribed again by the microphone.
 - **Dừng** or **Esc** stops; model loading or a current inference operation may
   have to finish first. A lost output or overload stops the session rather than
   switching inputs or silently skipping audio. Live sessions stop at eight

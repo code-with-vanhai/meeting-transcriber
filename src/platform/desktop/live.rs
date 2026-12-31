@@ -9,7 +9,7 @@ pub(super) struct Live {
     devices: Vec<Endpoint>,
     /// Explicitly chosen endpoint id; survives refreshes while still present.
     chosen: Option<String>,
-    lost_at: Option<String>,
+    lost_banner: Option<Banner>,
     pub(super) headphones_dismissed: bool,
     gaps: u64,
     anchor: Option<(u64, u64)>,
@@ -168,8 +168,8 @@ impl Ui {
                     "● Đang thu… (Esc để dừng)"
                 },
             )
-        } else if self.live.lost_at.is_some() {
-            return;
+        } else if let Some(lost) = &self.live.lost_banner {
+            lost.clone()
         } else {
             Banner::plain(if self.cues.is_empty() {
                 "Sẵn sàng (Ctrl+Enter để bắt đầu thu)."
@@ -210,7 +210,7 @@ impl Ui {
             return;
         }
         self.live.anchor = None;
-        self.live.lost_at = None;
+        self.live.lost_banner = None;
         self.live.headphones_dismissed = false;
         self.live.gaps = 0;
         self.live.clock_second = None;
@@ -283,7 +283,6 @@ impl Ui {
                 )
             }
             Err(error) => {
-                self.live.lost_at = Some(clock(at));
                 let banner = Banner {
                     kind: Kind::Error,
                     text: if stopped {
@@ -298,9 +297,10 @@ impl Ui {
                     detail: Some(error.to_string()),
                     actions: [None, None],
                 };
+                self.live.lost_banner = Some(banner.clone());
                 self.apply_banner(banner);
             }
-            Ok(()) => self.status("✓ Đã dừng. Phần đã chép được giữ lại; chưa xuất tệp nào."),
+            Ok(()) => self.success("✓ Đã dừng. Phần đã chép được giữ lại; chưa xuất tệp nào."),
         }
         self.live_describe();
     }

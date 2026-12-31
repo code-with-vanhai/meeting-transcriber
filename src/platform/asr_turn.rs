@@ -20,7 +20,7 @@ const SILENCE_LEAD: usize = RATE * 4 / 10;
 // Give TinyASR's fresh VAD and decoder a second of context around a soft onset.
 const WAKE_LEAD: usize = RATE;
 const LEAD_CAPACITY: usize = WAKE_LEAD + FRAME - 1;
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(any(test, all(windows, feature = "desktop")))]
 static ZERO: [f32; VAD_CHUNK] = [0.0; VAD_CHUNK];
 
 pub(super) struct Recognizer<'a> {
@@ -30,6 +30,7 @@ pub(super) struct Recognizer<'a> {
     session: Option<Session<'a>>,
     start: u64,
     heard: u64,
+    last_text: u64,
     quiet: usize,
     lead: VecDeque<f32>,
     vad: VadState,
@@ -50,6 +51,7 @@ impl<'a> Recognizer<'a> {
             session: Some(Self::open(models, lang, live)?),
             start: 0,
             heard: 0,
+            last_text: 0,
             quiet: 0,
             lead: VecDeque::with_capacity(LEAD_CAPACITY),
             vad: VadState::new(),
@@ -157,20 +159,25 @@ impl<'a> Recognizer<'a> {
             };
             emit(event, offset);
         })?;
+        if text {
+            self.last_text = self.heard;
+        }
         if probability > SPEECH_PROBABILITY || text {
             self.inactive = 0;
             self.idle_limit = SPOKEN_IDLE;
         } else {
             self.inactive = (self.inactive + VAD_CHUNK).min(self.idle_limit);
-            if self.inactive == self.idle_limit {
-                // A commit can leave a partial on screen. After prolonged
-                // inactivity, finish it rather than waiting for another event.
-                self.dormant = true;
-                self.wake_phase = Some(self.start % FRAME as u64);
-                self.inactive = 0;
-                self.idle_limit = INITIAL_IDLE;
-                self.close(emit);
-            }
+        }
+        // Voiced noise can keep TinyASR's buffer growing without producing
+        // words. Changing partials count as progress for long sentences.
+        if self.inactive == self.idle_limit
+            || self.session.is_some() && self.heard - self.last_text >= SPOKEN_IDLE as u64
+        {
+            self.dormant = true;
+            self.wake_phase = Some(self.start % FRAME as u64);
+            self.inactive = 0;
+            self.idle_limit = INITIAL_IDLE;
+            self.close(emit);
         }
         Ok(())
     }
@@ -198,6 +205,7 @@ impl<'a> Recognizer<'a> {
                 };
                 self.lead.drain(..self.lead.len().saturating_sub(lead));
                 self.start = self.heard - self.lead.len() as u64;
+                self.last_text = self.heard;
                 self.quiet = 0;
                 let offset = self.offset();
                 let (head, tail) = self.lead.as_slices();
@@ -234,20 +242,24 @@ impl<'a> Recognizer<'a> {
         self.lead.extend(samples);
     }
 
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(any(test, all(windows, feature = "desktop")))]
     pub(super) fn silence(
         &mut self,
         mut count: u64,
         mut emit: impl FnMut(Event, i64),
     ) -> io::Result<()> {
         while count != 0 {
-            if self.dormant && self.pending == 0 && count >= LEAD_CAPACITY as u64 {
-                self.lead.clear();
-                self.lead.resize(LEAD_CAPACITY, 0.0);
-                self.heard += count;
-                break;
+            if self.dormant && self.pending == 0 {
+                let complete = count / VAD_CHUNK as u64 * VAD_CHUNK as u64;
+                if complete >= LEAD_CAPACITY as u64 {
+                    self.lead.clear();
+                    self.lead.resize(LEAD_CAPACITY, 0.0);
+                    self.heard += complete;
+                    count -= complete;
+                    continue;
+                }
             }
-            let n = count.min(VAD_CHUNK as u64) as usize;
+            let n = count.min((VAD_CHUNK - self.pending) as u64) as usize;
             self.push(&ZERO[..n], &mut emit)?;
             count -= n as u64;
         }
@@ -278,8 +290,17 @@ impl<'a> Recognizer<'a> {
 
     fn close(&mut self, emit: &mut impl FnMut(Event, i64)) {
         if let Some(mut session) = self.session.take() {
+            let mut committed = false;
             for event in session.finish() {
+                committed |= matches!(&event, Event::Commit(words) if !words.is_empty());
                 emit(event, self.offset());
+            }
+            if committed {
+                // Keep the original frame phase/context length, but don't
+                // let the next decoder hear audio just finalized by this one.
+                for sample in &mut self.lead {
+                    *sample = 0.0;
+                }
             }
         }
     }
@@ -289,6 +310,70 @@ impl<'a> Recognizer<'a> {
 mod tests {
     use super::*;
     use crate::platform::{asr, audio};
+
+    #[test]
+    #[ignore = "requires locally provisioned Vietnamese model"]
+    fn sustained_voiced_noise_without_text_releases_session() -> io::Result<()> {
+        let model_dir = std::env::var_os("MT_TEST_MODELS")
+            .ok_or_else(|| io::Error::other("set MT_TEST_MODELS"))?;
+        let models = asr::models(model_dir.as_ref(), Language::Vietnamese)?;
+        let mut engine = Recognizer::new(&models, Language::Vietnamese, true)?;
+        let block = [0.0001; VAD_CHUNK];
+        for _ in 0..SPOKEN_IDLE.div_ceil(VAD_CHUNK) {
+            engine.scored_block(&block, 0.9, &mut |_, _| {})?;
+        }
+        assert!(engine.dormant && engine.session.is_none());
+        assert!(engine.lead.iter().all(|sample| *sample == block[0]));
+        engine.push(&block[..1], |_, _| {})?;
+        let before = engine.heard;
+        engine.silence(100 * VAD_CHUNK as u64 + 16, |_, _| {})?;
+        assert_eq!(engine.heard - before, 100 * VAD_CHUNK as u64);
+        assert_eq!(engine.pending, 17);
+        assert!(engine.lead.iter().all(|sample| *sample == 0.0));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires locally provisioned Vietnamese model and speech WAV"]
+    fn idle_final_does_not_replay_its_audio_at_next_wake() -> io::Result<()> {
+        let model_dir = std::env::var_os("MT_TEST_MODELS")
+            .ok_or_else(|| io::Error::other("set MT_TEST_MODELS"))?;
+        let speech_path = std::env::var_os("MT_TEST_VI_WAV")
+            .ok_or_else(|| io::Error::other("set MT_TEST_VI_WAV"))?;
+        let models = asr::models(model_dir.as_ref(), Language::Vietnamese)?;
+        let mut speech = Vec::new();
+        audio::stream(speech_path.as_ref(), |samples| {
+            speech.extend_from_slice(samples)
+        })?;
+        speech.truncate(
+            speech
+                .iter()
+                .rposition(|&sample| sample != 0.0)
+                .unwrap_or(0)
+                + 1,
+        );
+        let mut engine = Recognizer::new(&models, Language::Vietnamese, true)?;
+        for block in speech.as_chunks::<VAD_CHUNK>().0 {
+            engine.scored_block(block, 0.9, &mut |_, _| {})?;
+        }
+        // Force the next scored block to reach the acoustic idle deadline
+        // while the last utterance is still pending and in the wake lead.
+        engine.inactive = engine.idle_limit - VAD_CHUNK;
+        let mut committed = false;
+        engine.scored_block(&[0.0001; VAD_CHUNK], 0.0, &mut |event, _| {
+            committed |= matches!(event, Event::Commit(words) if !words.is_empty());
+        })?;
+        assert!(
+            committed && engine.dormant,
+            "fixture must commit on idle close"
+        );
+        assert!(engine.lead.iter().all(|sample| *sample == 0.0));
+        engine.scored_block(&[0.0001; VAD_CHUNK], 0.9, &mut |event, _| {
+            assert!(!matches!(event, Event::Commit(words) if !words.is_empty()));
+        })?;
+        assert!(engine.session.is_some());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires locally provisioned Vietnamese model and the six-turn wake.wav"]

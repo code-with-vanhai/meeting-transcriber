@@ -168,9 +168,14 @@ impl Ui {
             return;
         }
         self.tab = tab;
-        // SAFETY: the tab control exists before the first switch.
+        // SAFETY: both windows are owned by this UI thread; DestroyWindow
+        // saves the subtitle settings through its WM_DESTROY handler.
         unsafe {
             send(self.tabs, TCM_SETCURSEL, usize::from(tab == Tab::Live), 0);
+            if tab == Tab::File && subtitles::is_open(self.sub) {
+                let _ = DestroyWindow(self.sub);
+                self.sub = HWND::default();
+            }
         }
         settings::write(settings::TAB, u32::from(tab == Tab::Live));
         if tab == Tab::Live {

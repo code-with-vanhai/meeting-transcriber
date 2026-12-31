@@ -70,6 +70,18 @@ pub(crate) fn stop_microphone<T, F>(
 }
 
 #[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) fn preserve_tail(user_stopped: bool, captures: &[&io::Result<()>]) -> bool {
+    let mut lost = false;
+    for error in captures.iter().filter_map(|capture| capture.as_ref().err()) {
+        if error.kind() != io::ErrorKind::NotConnected {
+            return false;
+        }
+        lost = true;
+    }
+    user_stopped || lost
+}
+
+#[cfg(any(test, all(windows, feature = "desktop")))]
 pub(crate) fn capture_result(
     results: impl IntoIterator<Item = io::Result<()>>,
     skipped: bool,
@@ -171,6 +183,42 @@ mod tests {
         assert_eq!(speaker, [1, 2, 3]);
         assert_eq!(mic_committed, [1, 0]);
         assert!(mic.is_none());
+    }
+
+    #[test]
+    fn device_loss_preserves_queued_audio_on_either_channel_but_overload_does_not() {
+        let lost = Err(io::Error::from(io::ErrorKind::NotConnected));
+        let overload = Err(io::Error::other("overload"));
+        for captures in [[&lost, &Ok(())], [&Ok(()), &lost]] {
+            let preserve = preserve_tail(false, &captures);
+            for capture in captures {
+                let mut heard = vec![1];
+                let (decode, skipped) = drain_tail(
+                    [2, 3],
+                    Ok::<_, io::Error>(()),
+                    || preserve,
+                    |packet| {
+                        heard.push(packet);
+                        Ok(())
+                    },
+                );
+                assert!(decode.is_ok());
+                assert_eq!(heard, [1, 2, 3]);
+                assert!(!skipped);
+                let result = capture_result(
+                    [
+                        capture
+                            .as_ref()
+                            .map(|_| ())
+                            .map_err(|error| io::Error::from(error.kind())),
+                        decode,
+                    ],
+                    skipped,
+                );
+                assert_eq!(result.is_err(), capture.is_err());
+                assert!(!preserve_tail(false, &[capture, &overload]));
+            }
+        }
     }
 
     #[test]
