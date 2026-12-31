@@ -2,7 +2,7 @@ use std::{
     io,
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::SyncSender,
     },
     time::{Duration, Instant},
@@ -36,6 +36,7 @@ pub(super) enum Event {
 pub(super) struct LiveUpdates {
     pub(super) mailbox: Mailbox,
     pub(super) closing: AtomicBool,
+    pub(super) mic_muted_at: AtomicU64,
 }
 
 fn load(lang: Language) -> io::Result<asr::Models> {

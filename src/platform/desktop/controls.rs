@@ -69,7 +69,6 @@ impl Ui {
             refresh: button(w!("Làm mới"), REFRESH)?,
             subtitles: button(w!("Phụ đề tách rời"), SUBTITLES)?,
             topmost: check(w!("Luôn trên cùng"), TOPMOST)?,
-            mic: check(w!("Thêm micro của tôi"), MIC)?,
             record: check(w!("Lưu bản ghi âm"), RECORD)?,
             language_label: label(w!("Ngôn ngữ"), no_style)?,
             language: child(
@@ -239,7 +238,6 @@ impl Ui {
                 (self.refresh, !file),
                 (self.subtitles, !file),
                 (self.topmost, !file),
-                (self.mic, !file),
                 (self.record, !file),
                 (self.partial_box, !file),
             ] {
@@ -254,7 +252,6 @@ impl Ui {
             let _ = EnableWindow(self.start, !running && can_start);
             let _ = EnableWindow(self.refresh, !running);
             let _ = EnableWindow(self.source, !running && self.live_has_devices());
-            let _ = EnableWindow(self.mic, !running);
             let _ = EnableWindow(self.record, !running);
             let _ = EnableWindow(self.language, !running);
             let _ = EnableWindow(self.subtitles, !file && (running || has_text));

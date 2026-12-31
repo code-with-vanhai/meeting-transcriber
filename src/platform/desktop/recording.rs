@@ -5,8 +5,8 @@ use std::{
     path::PathBuf,
     ptr, slice,
     sync::{
-        atomic::Ordering,
-        mpsc::{SyncSender, TryRecvError},
+        atomic::{AtomicU64, Ordering},
+        mpsc::SyncSender,
     },
     thread,
     time::Duration,
@@ -22,7 +22,7 @@ use windows::{
 
 use super::{super::live_capture, worker::Event};
 use crate::core::recording::{
-    mp4::Mp4, Aligned, Inbox, Output, Pcm, Request, BYTES_PER_SECOND, FRAME, RATE,
+    mp4::Mp4, Inbox, Mixer, Output, Request, BYTES_PER_SECOND, FRAME, RATE,
 };
 
 // wmcodecdsp.h; the Windows bindings don't expose this coclass.
@@ -30,164 +30,83 @@ const AAC_ENCODER: GUID = GUID::from_u128(0x93af0c51_2275_45d2_a35b_f2ba21caed00
 const PCM_BLOCK: usize = FRAME as usize;
 
 pub(super) enum Update {
-    Started {
-        speaker: Option<PathBuf>,
-    },
+    Started(PathBuf),
     Ended {
         path: Option<PathBuf>,
         warning: Option<String>,
     },
     Unavailable(String),
+    MicUnavailable(String),
 }
 
 pub(super) fn run(
     request: Request,
     origin: u64,
     speaker: Inbox,
-    mic: Option<Inbox>,
+    mic: Inbox,
+    mute_at: &AtomicU64,
     tx: &SyncSender<Event>,
 ) {
     let report = |update| {
         let _ = tx.send(Event::Recording(update));
     };
-    if let Err(error) = write_session(request, origin, speaker, mic, &report) {
+    if let Err(error) = write_session(request, Mixer::new(origin, speaker, mic), mute_at, &report) {
         report(Update::Unavailable(error.to_string()));
     }
 }
 
 fn write_session(
     request: Request,
-    origin: u64,
-    speaker: Inbox,
-    mic: Option<Inbox>,
+    mut mixer: Mixer,
+    mute_at: &AtomicU64,
     report: &impl Fn(Update),
 ) -> io::Result<()> {
     let _com = live_capture::Apartment::enter()?;
     // SAFETY: this is the dedicated writer thread, outside a loader callback.
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(mf)?;
     let _runtime = Runtime;
-    let speaker_encoder = Encoder::new().map_err(mf)?;
-    let mic_encoder = mic
-        .as_ref()
-        .map(|_| Encoder::new())
-        .transpose()
-        .map_err(mf)?;
-    let (out, mic_out) = request.open(mic.is_some())?;
-    let mut speaker = Track::start(out, speaker_encoder, speaker, origin, true, report);
-    let mut mic = match mic_out.zip(mic_encoder).zip(mic) {
-        Some(((out, encoder), inbox)) => Track::start(out, encoder, inbox, origin, false, report),
-        None => None,
-    };
-    while speaker.is_some() || mic.is_some() {
-        let mut busy = false;
-        for slot in [&mut speaker, &mut mic] {
-            if let Some(track) = slot.as_mut() {
-                match track.poll() {
-                    Ok(Some(active)) => busy |= active,
-                    stopped => {
-                        if let Some(track) = slot.take() {
-                            track.finish(stopped.err(), report);
-                        }
-                    }
-                }
-            }
-        }
-        if !busy && (speaker.is_some() || mic.is_some()) {
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-    Ok(())
-}
-
-struct Track {
-    path: PathBuf,
-    inbox: Inbox,
-    aligned: Aligned<EncodedFile>,
-}
-
-impl Track {
-    fn start(
-        out: Output,
-        encoder: Encoder,
-        inbox: Inbox,
-        origin: u64,
-        speaker: bool,
-        report: &impl Fn(Update),
-    ) -> Option<Self> {
-        let Output { path, file } = out;
-        match Mp4::new(file) {
-            Ok(mp4) => {
-                report(Update::Started {
-                    speaker: speaker.then(|| path.clone()),
-                });
-                Some(Self {
-                    path,
-                    inbox,
-                    aligned: Aligned::new(origin, EncodedFile { mp4, encoder }),
-                })
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&path);
-                report(Update::Unavailable(format!("{}: {error}", path.display())));
-                None
-            }
-        }
-    }
-
-    fn poll(&mut self) -> io::Result<Option<bool>> {
-        // Read the clock before checking for an empty queue. The timeline's
-        // guard leaves in-flight capture packets room before committing silence.
-        let now = live_capture::now()?;
-        for _ in 0..16 {
-            match self.inbox.receiver.try_recv() {
-                Ok(packet) => self.aligned.packet(packet)?,
-                Err(TryRecvError::Empty) => {
-                    self.aligned.idle(now)?;
-                    return Ok(Some(false));
-                }
-                Err(TryRecvError::Disconnected) => return Ok(None),
-            }
-        }
-        Ok(Some(true))
-    }
-
-    fn finish(self, error: Option<io::Error>, report: &impl Fn(Update)) {
-        let Self {
-            path,
-            aligned,
-            inbox,
-        } = self;
-        let overflow = inbox.overflow.load(Ordering::Acquire);
-        drop(inbox);
-        let EncodedFile {
-            mut mp4,
-            mut encoder,
-        } = aligned.output;
-        let encode = if error.is_none() {
-            encoder.finish(&mut mp4)
-        } else {
-            Ok(())
-        };
-        let finalize = mp4.finish();
-        let has_audio = mp4.has_audio();
-        drop(mp4);
-        let error = error
-            .or_else(|| encode.err())
-            .or_else(|| finalize.err())
-            .or_else(|| {
-                overflow
-                    .then(|| io::Error::other("Bộ đệm lưu bản ghi đã đầy; chỉ giữ phần trước đó."))
-            });
-        if !has_audio {
+    let mut encoder = Encoder::new().map_err(mf)?;
+    let Output { path, file } = request.open()?;
+    let mut mp4 = match Mp4::new(file) {
+        Ok(mp4) => mp4,
+        Err(error) => {
             let _ = fs::remove_file(&path);
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", path.display()),
+            ));
         }
-        report(Update::Ended {
-            warning: error
-                .map(|e| format!("{}: {e}", path.display()))
-                .or_else(|| (!has_audio).then(|| "Không có âm thanh để lưu.".into())),
-            path: has_audio.then_some(path),
-        });
+    };
+    report(Update::Started(path.clone()));
+    let encode = (|| {
+        let mut block = [0; 1600];
+        loop {
+            let now = live_capture::now()?;
+            match mixer.poll(now, mute_at.load(Ordering::Acquire), &mut block) {
+                Some(0) => thread::sleep(Duration::from_millis(20)),
+                Some(n) => encoder.write(&block[..n], &mut mp4)?,
+                None => return encoder.finish(&mut mp4),
+            }
+        }
+    })();
+    let overflow = mixer.overflowed();
+    drop(mixer);
+    let finalize = mp4.finish();
+    let has_audio = mp4.has_audio();
+    drop(mp4);
+    let error = encode.and(finalize).err().or_else(|| {
+        overflow.then(|| io::Error::other("Bộ đệm lưu bản ghi đã đầy; bản ghi thiếu âm thanh."))
+    });
+    if !has_audio {
+        let _ = fs::remove_file(&path);
     }
+    report(Update::Ended {
+        warning: error
+            .map(|e| format!("{}: {e}", path.display()))
+            .or_else(|| (!has_audio).then(|| "Không có âm thanh để lưu.".into())),
+        path: has_audio.then_some(path),
+    });
+    Ok(())
 }
 
 struct Runtime;
@@ -200,17 +119,6 @@ impl Drop for Runtime {
 
 fn mf(error: windows::core::Error) -> io::Error {
     io::Error::other(format!("Bộ mã hóa AAC của Windows: {error}"))
-}
-
-struct EncodedFile {
-    mp4: Mp4,
-    encoder: Encoder,
-}
-
-impl Pcm for EncodedFile {
-    fn write(&mut self, input: &[i16]) -> io::Result<()> {
-        self.encoder.write(input, &mut self.mp4)
-    }
 }
 
 struct Encoder {

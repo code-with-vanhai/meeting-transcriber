@@ -31,8 +31,8 @@ impl AudioBudget {
     }
 }
 
-const TICKS_PER_SAMPLE: u64 = 625; // 16 kHz on the WASAPI 100 ns clock.
-const SILENCE_GUARD: u64 = 5_000_000; // Leave 500 ms for a packet still in flight.
+pub(crate) const TICKS_PER_SAMPLE: u64 = 625; // 16 kHz on the WASAPI 100 ns clock.
+pub(crate) const SILENCE_GUARD: u64 = 5_000_000; // Leave 500 ms for a packet still in flight.
 const TIMESTAMP_JITTER: u64 = 32; // 2 ms; keep samples rather than trimming them.
 
 /// A flagged time jump between active packets is evidence of lost audio. A
@@ -59,6 +59,11 @@ impl Timeline {
         let target = self.sample_at(time);
         (self.fed.saturating_sub(target) <= TIMESTAMP_JITTER)
             .then(|| target.saturating_sub(self.fed))
+    }
+
+    #[cfg(all(windows, feature = "desktop"))]
+    pub(crate) fn late_samples(&self, time: u64) -> u64 {
+        self.fed.saturating_sub(self.sample_at(time))
     }
 
     pub(crate) fn padding_for_idle(&self, now: u64) -> u64 {

@@ -199,14 +199,13 @@ fn drain(
             ));
         }
         let duration = frames as u64 * SAMPLE_TICKS;
-        // An uncertain timestamp is placed by the clock at the packet's end; a discontinuity
-        // never moves the timeline backwards.
+        // Trust a valid device QPC rather than chaining nominal frame durations:
+        // a faster device clock would otherwise move that source progressively late.
         let start = if has(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) {
-            super::now()?.saturating_sub(duration)
+            super::now()?.saturating_sub(duration).max(previous.0)
         } else {
             qpc
-        }
-        .max(previous.0);
+        };
         let audible =
             !has(AUDCLNT_BUFFERFLAGS_SILENT) && samples.iter().any(|s| s.unsigned_abs() > 1);
         let lost = crate::core::live_time::confirmed_gap(

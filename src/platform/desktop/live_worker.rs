@@ -155,17 +155,17 @@ struct Feed<'a> {
     last_end: u64,
     changed: bool,
     inference: Duration,
-    suffix: &'static str,
+    prefix: &'static str,
     packets: u64,
     gaps: u64,
 }
 
 impl<'a> Feed<'a> {
-    fn new(engine: Recognizer<'a>, origin: u64, suffix: &'static str) -> Self {
+    fn new(engine: Recognizer<'a>, origin: u64, prefix: &'static str) -> Self {
         Self {
             engine,
             time: Timeline::new(origin),
-            suffix,
+            prefix,
             partial: None,
             ready: Vec::new(),
             mono: Vec::new(),
@@ -178,18 +178,33 @@ impl<'a> Feed<'a> {
     }
 
     fn packet(&mut self, packet: Packet) -> io::Result<()> {
-        let pad = self
-            .time
-            .padding_for_packet(packet.time)
-            .ok_or_else(|| io::Error::other("Âm thanh đến quá muộn để giữ đúng mốc thời gian."))?;
+        let (pad, trim) = match self.time.padding_for_packet(packet.time) {
+            Some(pad) => (pad, 0),
+            None => {
+                // A stalled endpoint can deliver old PCM after idle was
+                // committed. Keep only the part still on the open timeline.
+                let trim = self
+                    .time
+                    .late_samples(packet.time)
+                    .min(packet.samples.len() as u64);
+                self.gaps += 1;
+                if trim == packet.samples.len() as u64 {
+                    return Ok(());
+                }
+                (0, trim as usize)
+            }
+        };
         if packet.discontinuity && self.packets != 0 {
             self.gaps += 1;
         }
         self.packets += 1;
         self.silence(pad)?;
         self.mono.clear();
-        self.mono
-            .extend(packet.samples.into_iter().map(|s| f32::from(s) / 32768.0));
+        self.mono.extend(
+            packet.samples[trim..]
+                .iter()
+                .map(|&s| f32::from(s) / 32768.0),
+        );
         let start = Instant::now();
         let mut events = Vec::new();
         let result = self
@@ -225,7 +240,7 @@ impl<'a> Feed<'a> {
                         cue.end_ms = cue.end_ms.min(self.time.fed_ms());
                         if cue.end_ms > cue.start_ms && !cue.text.is_empty() {
                             self.last_end = cue.end_ms;
-                            cue.text.push_str(self.suffix);
+                            cue.text.insert_str(0, self.prefix);
                             self.ready.push(cue);
                             self.changed = true;
                         }
@@ -235,7 +250,7 @@ impl<'a> Feed<'a> {
                     let next = asr::cue(open.iter().chain(&tail), offset)
                         .filter(|cue| !cue.text.is_empty())
                         .map(|mut cue| {
-                            cue.text.push_str(self.suffix);
+                            cue.text.insert_str(0, self.prefix);
                             cue
                         });
                     let same = self.partial.as_ref().map(|cue| &cue.text)
@@ -338,7 +353,7 @@ fn recognize(
     let mut mic_feed = mic
         .map(|_| Recognizer::new(&models, lang, true))
         .transpose()?
-        .map(|engine| Feed::new(engine, origin, " (micro)"));
+        .map(|engine| Feed::new(engine, origin, "Tôi: "));
     if stop.load(Relaxed) {
         return Ok((Vec::new(), Ok(()), true));
     }
@@ -346,11 +361,11 @@ fn recognize(
     let mut cues = Vec::new();
     let (wake, ready) = mpsc::sync_channel(1);
     let result = thread::scope(|scope| {
-        let inputs = arm(recording, mic.is_some(), |request, inbox, mic_inbox| {
+        let inputs = arm(recording, |request, inbox, mic_inbox| {
             thread::Builder::new()
                 .name("recording".into())
                 .spawn_scoped(scope, move || {
-                    recording::run(request, origin, inbox, mic_inbox, tx)
+                    recording::run(request, origin, inbox, mic_inbox, &updates.mic_muted_at, tx)
                 })
                 .map(drop)
         });
@@ -379,11 +394,7 @@ fn recognize(
             if started.elapsed() >= MAX_SESSION {
                 break Err(io::Error::other("Đã đạt giới hạn 8 giờ cho một phiên."));
             }
-            if speaker.handle.is_finished()
-                || microphone.as_ref().is_some_and(|channel| {
-                    channel.handle.is_finished() && !mic.is_some_and(|stop| stop.load(Relaxed))
-                })
-            {
+            if speaker.handle.is_finished() {
                 ended = true;
                 break Ok(());
             }
@@ -409,15 +420,20 @@ fn recognize(
             }
             if let Some(feed) = mic_feed.as_mut() {
                 let mic_off = || mic.is_some_and(|stop| stop.load(Relaxed));
-                // Stop taking the normal mic batch as soon as Mic Off is requested.
-                // Its remaining queue gets the same bounded drain as normal Stop.
+                // Drain the mic tail independently on mute or device loss.
+                let mic_ended = microphone
+                    .as_ref()
+                    .is_some_and(|channel| channel.handle.is_finished());
                 let skipped = stop_microphone(
                     &mut microphone,
-                    mic_off(),
+                    mic_off() || mic_ended,
                     feed,
                     |channel, feed| {
                         let deadline = Instant::now() + STOP_GRACE;
                         let tail = channel.join();
+                        if let Err(error) = &tail.result {
+                            report_mic_loss(mic, tx, error);
+                        }
                         let preserve = preserve_tail(true, &[&tail.result]);
                         let (decode, skipped) = tail.finish(
                             feed,
@@ -445,13 +461,7 @@ fn recognize(
                             feed.silence(feed.time.padding_for_idle(live_capture::now()?))?;
                             break;
                         }
-                        Err(TryRecvError::Disconnected) => {
-                            if !mic.is_some_and(|stop| stop.load(Relaxed)) {
-                                ended = true;
-                                return Ok(());
-                            }
-                            break;
-                        }
+                        Err(TryRecvError::Disconnected) => break,
                     }
                 }
             }
@@ -477,8 +487,10 @@ fn recognize(
         let stopped_at = Instant::now();
         let speaker = speaker.join();
         let microphone = microphone.map(Channel::join);
-        let mic_capture = microphone.as_ref().map_or(&Ok(()), |tail| &tail.result);
-        let preserve = run.is_ok() && preserve_tail(user_stopped, &[&speaker.result, mic_capture]);
+        if let Some(Err(error)) = microphone.as_ref().map(|tail| &tail.result) {
+            report_mic_loss(mic, tx, error);
+        }
+        let preserve = run.is_ok() && preserve_tail(user_stopped, &[&speaker.result]);
         let deadline = stopped_at + if preserve { STOP_GRACE } else { Duration::ZERO };
         let (speaker_decode, speaker_skipped) =
             speaker.finish(&mut speaker_feed, deadline, &updates.closing);
@@ -503,19 +515,21 @@ fn recognize(
         };
         cues.extend(take_ready(&mut speaker_feed, mic_feed.as_mut()));
         let result = capture_result(
-            [
-                run,
-                speaker.result,
-                microphone.map_or(Ok(()), |tail| tail.result),
-                speaker_decode,
-                mic_decode,
-                flush,
-            ],
+            [run, speaker.result, speaker_decode, mic_decode, flush],
             speaker_skipped || mic_skipped,
         );
         (result, user_stopped)
     });
     Ok((cues, result.0, result.1))
+}
+
+fn report_mic_loss(mic: Option<&AtomicBool>, tx: &SyncSender<Event>, error: &io::Error) {
+    if let Some(stop) = mic {
+        stop.store(true, Relaxed);
+    }
+    let _ = tx.send(Event::Recording(recording::Update::MicUnavailable(
+        error.to_string(),
+    )));
 }
 
 struct Live<'a> {

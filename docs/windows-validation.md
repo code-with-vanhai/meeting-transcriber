@@ -4,7 +4,7 @@ Run on Windows using the packaged EXE and the three locally provisioned model fi
 
 1. **No call:** Quit Teams. Open the app and confirm Live starts on the selected output only after **Bắt đầu**, with mic off. Start with silence, play a short local spoken clip and then go silent again. Confirm elapsed advances through silence; first partial, final, and exported timestamps follow the actual audio. Check copy, TXT/SRT (no partial), stop on Esc, and the unsaved-close choices. Open/close detached subtitles without stopping capture; test always-on-top and font shortcuts. In File, open a WAV and an MP4, transcribe and export, and stop one job mid-file. Check Tab/Shift+Tab, keyboard shortcuts, and 100/125/150/200% DPI, including a monitor move and minimum window size.
 2. **One Teams test call:** If available, route Teams to a non-default output, open Live and refresh while the call is audible. Verify the recommended endpoint and manually select a different endpoint, then switch back explicitly before starting. Use Echo or a consenting test caller. With mic off and monitoring on headphones, verify a local spoken phrase that is not played back is not transcribed; heard call audio is. Play speech in another app on the same device and check that it is transcribed; the app does not attempt to identify the audio owner. Confirm another app playing on a different output does not enter this transcript.
-3. **Mic and device changes:** Start a new run with **Thêm micro của tôi**. Verify local speech is marked `(micro)` and that the speaker-echo warning is shown for a non-headphone output. Change the Windows default output, unplug/disable the selected output, then change/remove the mic in a new mic-on run. Check each stop/notice, retained finals, no silent switch and explicit restart. Restart Teams during a run without changing the output: silence alone should not stop the session, and audio on the same selected output should resume without starting a new capture.
+3. **Mic and device changes:** Start with **Lưu bản ghi âm** checked. Verify local speech is marked `Tôi:` and the speaker-echo warning appears on non-headphone output. Check an absent mic, denied microphone access, and removal or change of the default communications mic during a run. Verify the warning and that speaker transcription and the same `.m4a` continue, without switching mics. Separately change the default output or remove the selected output and verify its stop/notice and retained finals. Restart Teams without changing output: silence alone should not stop the session.
 4. **30 minutes:** Use repeated speech plus silence, first with speaker only, then with mic if comparing both modes. Capture at least 20 clearly annotated speech intervals and note visible partial/final arrival using a screen recording or external stopwatch on the same time base. Measure first text from spoken onset and final from acoustic end. Report p95 for each, sample count, queue delay trend, errors, and speech omissions (include misses, not just successful timings). Targets: 1 s first text, 2 s final. Check the visible overload/source-loss state and exported finals if either occurs, and confirm no capture continues after stop/exit.
 
 ### Optional Live recording
@@ -27,8 +27,8 @@ Get-ChildItem -LiteralPath $dir -Filter *.m4a | Where-Object FullName -NotIn $be
    compare missed phrases and timestamps, not one differing line. For a disk
    audit, filter Process Monitor by the app PID and check that no audio or
    temporary recording is created.
-2. Turn the box on with mic off. Start, verify the checkbox is locked and the
-   status says it is saving, speak/play markers separated by at least 10 seconds
+2. Turn the box on and use headphones. Start, verify the checkbox is locked and
+   the status says it is saving, speak/play distinct markers separated by at least 10 seconds
    of actual loopback idle, and repeat near the end of a 30-minute session.
    Stop, export SRT, and confirm the displayed audio names/folder and export
    basename. Open in the standard Windows Media Player, verify the displayed
@@ -38,9 +38,15 @@ Get-ChildItem -LiteralPath $dir -Filter *.m4a | Where-Object FullName -NotIn $be
    times to distinguish recognition boundary error from recording drift.
    Restart twice within the same minute to verify exclusive naming. Reopen the
    app and check the preference was remembered.
-3. Repeat with mic on and headphones. Verify `-mic.m4a` exists and each source
-   has its own audio with a shared start; compare cutoffs after **Tắt micro**.
-   Check Stop, Close with unsaved-text prompt, and endpoint removal separately.
+3. Verify exactly one new `.m4a` includes both distinct markers, including a
+   simultaneous section without audible clipping. Click **Tắt micro** while
+   speaking; repeat both markers, verify only the output marker remains after
+   the click and the output has not shifted against the SRT. Check that the mic
+   cannot be re-enabled until the next run. Repeat using a mic with a different
+   device format (e.g. Bluetooth) and compare alignment again after 30 minutes.
+  Suspend and resume during another run; confirm the recording and transcript
+  continue if Windows keeps the endpoints. Repeat with Documents redirected
+  to a disposable slow volume, then verify the recorded markers after recovery.
 4. Start with recording on and continue playing distinct speech for at least
    20 seconds. While still recording, run `Stop-Process -Id $app.Id -Force`.
    Open the newly created file from the listing in Windows Media Player. Verify
@@ -61,10 +67,10 @@ Get-ChildItem -LiteralPath $dir -Filter *.m4a | Where-Object FullName -NotIn $be
 
 - **UI not draining:** With speech playing to the selected output, hold the detached subtitle context menu open for 25 seconds. On dismissal, expect all finalized lines in order, only the current partial (if any), no overload, and recording still active. Repeat while dragging the main window. Compare export with the spoken fixture.
 - **Always on top:** Check initial checkbox against window stacking. Toggle off and on in the main window, then off and on from the subtitle context menu. Compare the checkbox, menu check mark and actual stacking against another app each time. Close the subtitles with ✕, verify the checkbox is disabled, then reopen and verify the persisted state.
-- **Quiet mic:** With the speaker idle, leave the mic enabled in a quiet room for several minutes. Check that memory does not rise steadily and idle CPU is lower than when speaking. Speak quietly after the pause; verify the first words, `(micro)` and time alignment. Watch `mic_queued_ms` for growth with the speaker idle, and repeat with a Bluetooth mic if available.
+- **Quiet mic:** With the speaker idle, leave the mic enabled in a quiet room for several minutes. Check that memory does not rise steadily and idle CPU is lower than when speaking. Speak quietly after the pause; verify the first words, `Tôi:` and time alignment. Watch `mic_queued_ms` for growth with the speaker idle, and repeat with a Bluetooth mic if available.
 - **Endpoint before Start:** With Live already open, change the Windows default without touching the output selector. Start only on the endpoint displayed; if that endpoint disappeared, expect an error, not silent fallback. After a source-loss error with unsaved text, cancel the discard prompt and verify the error and transcript remain.
 - **Về cuối:** Scroll up while Live is adding lines. The round down-arrow button appears in a reserved strip centered below the transcript, without covering text or moving the viewport. Resize and select text, then click the button or press End. Check hover, press, keyboard focus and visibility in light, dark and high contrast.
-- **Stop/close:** Stop normally during the last words and confirm they are finalized. Repeat by disconnecting either source mid-sentence with both channels active: check that both in-progress lines are finalized and that skipped audio is reported. Under overload or with a backlog on close, check prompt recovery and that finalized text is exportable. The grace period limits queued audio sent to ASR; an in-flight packet or final decode is not preempted.
+- **Stop/close:** Stop normally during the last words and confirm they are finalized. Disconnect the output mid-sentence and check the stop warning and retained text. Disconnect just the mic in a separate run and check that speaker audio and text continue. Under overload or with a backlog on close, check prompt recovery and that finalized text is exportable. The grace period limits queued audio sent to ASR; an in-flight packet or final decode is not preempted.
 
 For backlog evidence, launch from PowerShell with a new metrics path for each
 session (leave the environment variable unset for ordinary use):

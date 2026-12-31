@@ -92,9 +92,9 @@ impl Ui {
                 self.expanded = !self.expanded;
                 self.show_error();
             }
-            MIC => self.live_banner(),
             RECORD if self.job.is_none() => {
                 settings::write(settings::RECORD, u32::from(self.record_checked()));
+                self.live_show_banner();
             }
             AUX1 | AUX2 => {
                 let index = usize::from(id == AUX2);
@@ -129,22 +129,20 @@ impl Ui {
     fn run_aux(&mut self, aux: Aux) {
         match aux {
             Aux::MicOff => {
-                // SAFETY: BM_SETCHECK on a live checkbox.
-                unsafe {
-                    send(self.mic, BM_SETCHECK, 0, 0);
-                }
                 if let Some(Mode::Live {
                     mic_stop: Some(stop),
-                    ..
+                    updates,
                 }) = self.job.as_ref().map(|job| &job.mode)
                 {
-                    stop.store(true, Ordering::Relaxed);
+                    let cutoff = super::super::live_capture::now().unwrap_or(1);
+                    updates.mic_muted_at.store(cutoff, Ordering::Release);
+                    stop.store(true, Ordering::Release);
                 }
-                self.live_banner();
+                self.live_show_banner();
             }
             Aux::Headphones => {
                 self.live.headphones_dismissed = true;
-                self.live_banner();
+                self.live_show_banner();
             }
             Aux::Relocate => {
                 self.export(self.live.export_srt);

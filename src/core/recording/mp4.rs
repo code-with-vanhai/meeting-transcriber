@@ -291,7 +291,7 @@ mod tests {
                 .map_err(io::Error::other)?
                 .as_nanos()
         ));
-        let (out, _) = super::super::open(&folder, "test", false)?;
+        let out = super::super::open(&folder, "test")?;
         let result = Mp4::new(out.file).and_then(|writer| test(writer, &out.path));
         result.and(fs::remove_dir_all(folder))
     }

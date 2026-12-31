@@ -45,19 +45,22 @@ never downloads them.
   endpoint the app recommends it; otherwise it recommends the default output.
   You can override the recommendation before recording.
 - **Lưu bản ghi âm** is off by default and remembers your choice. Check it
-  before **Bắt đầu** to save the captured speaker stream locally under
-  `Documents\Meeting Transcriber\live-YYYYMMDD-HHMM.m4a`. With the mic on,
-  there is a separate `-mic.m4a` on the same timeline. Existing files are never
-  overwritten; transcript export uses the same session name. Audio uses the
-  Windows AAC encoder (96 kbps per file, about 43 MB/hour plus container overhead).
+  before **Bắt đầu** to save the selected output and Windows default
+  communications microphone together under
+  `Documents\Meeting Transcriber\live-YYYYMMDD-HHMM.m4a`. There is one file
+  on the transcript's timeline. With the box off, the microphone is not opened.
+  Existing files are never overwritten; transcript export uses the same session
+  name. Audio uses Windows AAC (96 kbps, about 43 MB/hour plus container overhead).
   Complete fragments are flushed about every two seconds of audio; an abrupt
   shutdown can lose the in-progress tail. The player may not show a duration
   or seek bar after a crash; duration is written when the app finishes saving.
   Closing or discarding the transcript does not delete saved audio. An
   audio-write error does not stop transcription.
-- The microphone is off by default. Enable it before starting to transcribe the
-  Windows default communications microphone separately. Use headphones to avoid
-  picked-up speaker audio being transcribed again by the microphone.
+- With recording enabled, microphone speech is transcribed as **Tôi**.
+  **Tắt micro** stops microphone capture for the rest of the session; the
+  selected output continues. A missing or disconnected mic is reported
+  without stopping the selected output. Headphones reduce echo in the
+  recording and duplicate speech in the transcript; there is no echo cancellation.
 - **Dừng** or **Esc** stops; model loading or a current inference operation may
   have to finish first. A lost output or overload stops the session rather than
   switching inputs or silently skipping audio. Live sessions stop at eight

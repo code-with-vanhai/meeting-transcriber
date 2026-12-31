@@ -92,7 +92,11 @@ impl Ui {
             {
                 mic_stop.store(true, Ordering::Relaxed);
             }
-            self.status("Đang dừng… giữ phần đã chép.");
+            if matches!(job.mode, Mode::Live { .. }) {
+                self.live_show_banner();
+            } else {
+                self.status("Đang dừng… giữ phần đã chép.");
+            }
             self.controls();
         }
     }

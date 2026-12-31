@@ -15,7 +15,6 @@ pub(crate) const AUX2: usize = 113;
 pub(crate) const REFRESH: usize = 114;
 pub(crate) const SUBTITLES: usize = 115;
 pub(crate) const TOPMOST: usize = 116;
-pub(crate) const MIC: usize = 117;
 pub(crate) const SOURCE: usize = 118;
 pub(crate) const TABS: usize = 119;
 pub(crate) const TABS_FILE: usize = 120;
@@ -31,7 +30,7 @@ pub(crate) fn command(wparam: usize) -> Option<usize> {
         // BN_CLICKED (also the posted TOPMOST command from the subtitle window).
         (
             OPEN | START | STOP | COPY | TXT | SRT | DETAILS | END | AUX1 | AUX2 | REFRESH
-            | SUBTITLES | TOPMOST | MIC | RECORD,
+            | SUBTITLES | TOPMOST | RECORD,
             0,
         ) => Some(id),
         (SOURCE, 1) => Some(id), // CBN_SELCHANGE
@@ -47,7 +46,7 @@ mod tests {
     fn actionable_controls_forward_clicks_or_source_selection() {
         for id in [
             OPEN, START, STOP, COPY, TXT, SRT, DETAILS, END, AUX1, AUX2, REFRESH, SUBTITLES,
-            TOPMOST, MIC, RECORD,
+            TOPMOST, RECORD,
         ] {
             assert_eq!(command(id), Some(id), "control {id}");
             assert_eq!(command(id | (1 << 16)), None);

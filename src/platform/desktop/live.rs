@@ -1,4 +1,4 @@
-//! Live tab: speaker endpoint selection, microphone opt-in, echo warning and
+//! Live tab: speaker endpoint selection, recording, echo warning and
 //! session state. Capture itself lives in `live_capture`/`worker`.
 
 use super::super::live_capture;
@@ -15,9 +15,10 @@ pub(super) struct Live {
     anchor: Option<(u64, u64)>,
     clock_second: Option<u64>,
     pub(super) export_srt: bool,
-    recording: usize,
-    saved_audio: Vec<PathBuf>,
-    recording_errors: Vec<String>,
+    recording: bool,
+    saved_audio: Option<PathBuf>,
+    recording_error: Option<String>,
+    mic_warning: Option<String>,
 }
 
 pub(super) struct Endpoint {
@@ -42,11 +43,6 @@ impl Ui {
         usize::try_from(index)
             .ok()
             .and_then(|index| self.live.devices.get(index))
-    }
-
-    fn live_mic_checked(&self) -> bool {
-        // SAFETY: synchronous query of a live checkbox.
-        unsafe { send(self.mic, BM_GETCHECK, 0, 0) }.0 == BST_CHECKED.0 as isize
     }
 
     pub(super) fn record_checked(&self) -> bool {
@@ -133,11 +129,12 @@ impl Ui {
             .job
             .as_ref()
             .is_some_and(|j| matches!(j.mode, Mode::Live { .. }));
-        let mic = if running {
-            self.job.as_ref().is_some_and(|j| self.live_running_mic(j))
-        } else {
-            self.live_mic_checked()
-        };
+        let stopping = self
+            .job
+            .as_ref()
+            .is_some_and(|job| job.stop.load(Ordering::Relaxed));
+        let mic =
+            running && !stopping && self.job.as_ref().is_some_and(|j| self.live_running_mic(j));
         let mut banner = if !self.has_devices() {
             Banner {
                 kind: Kind::Warning,
@@ -154,28 +151,26 @@ impl Ui {
                 detail: None,
                 actions: [None, None],
             }
-        } else if mic && !(self.live_headphones() || self.live.headphones_dismissed) {
+        } else if (mic || !running && self.live.lost_banner.is_none() && self.record_checked())
+            && !(self.live_headphones() || self.live.headphones_dismissed)
+        {
             Banner {
                 kind: Kind::Warning,
-                text: "! Micro đang bật cùng loa ngoài: nội dung họp có thể bị chép hai lần. Dùng tai nghe hoặc tắt micro.".into(),
+                text: "! Loa ngoài có thể lọt vào micro, gây tiếng vọng và lời chép lặp. Nên dùng tai nghe.".into(),
                 detail: None,
                 actions: [
-                    Some((Aux::MicOff, "Tắt micro")),
-                    Some((Aux::Headphones, "Tôi dùng tai nghe")),
+                    mic.then_some((Aux::MicOff, "Tắt micro")),
+                    mic.then_some((Aux::Headphones, "Tôi dùng tai nghe")),
                 ],
             }
         } else if running {
-            Banner::plain(
-                if self
-                    .job
-                    .as_ref()
-                    .is_some_and(|job| job.stop.load(Ordering::Relaxed))
-                {
-                    "Đang dừng… giữ phần đã chép."
-                } else {
-                    "● Đang thu… (Esc để dừng)"
-                },
-            )
+            let mut banner = Banner::plain(if stopping {
+                "Đang dừng… giữ phần đã chép."
+            } else {
+                "● Đang thu… (Esc để dừng)"
+            });
+            banner.actions[0] = mic.then_some((Aux::MicOff, "Tắt micro"));
+            banner
         } else if let Some(lost) = &self.live.lost_banner {
             lost.clone()
         } else {
@@ -202,9 +197,8 @@ impl Ui {
             return;
         };
         let id = endpoint.id.clone();
-        let mic_stop = self
-            .live_mic_checked()
-            .then(|| Arc::new(AtomicBool::new(false)));
+        let record = self.record_checked();
+        let mic_stop = record.then(|| Arc::new(AtomicBool::new(false)));
         let updates = Arc::new(worker::LiveUpdates::default());
         let mode = Mode::Live {
             mic_stop: mic_stop.clone(),
@@ -217,12 +211,10 @@ impl Ui {
         let source = documents
             .as_ref()
             .map_or_else(|| PathBuf::from(&name), |folder| folder.join(&name));
-        let recording = self
-            .record_checked()
-            .then(|| crate::core::recording::Request {
-                folder: documents.map(|dir| dir.join("Meeting Transcriber")),
-                stem,
-            });
+        let recording = record.then(|| crate::core::recording::Request {
+            folder: documents.map(|dir| dir.join("Meeting Transcriber")),
+            stem,
+        });
         if !self.begin(mode, move |stop, tx| {
             worker::run_live(
                 &id,
@@ -236,9 +228,10 @@ impl Ui {
         }) {
             return;
         }
-        self.live.recording = 0;
-        self.live.saved_audio.clear();
-        self.live.recording_errors.clear();
+        self.live.recording = false;
+        self.live.saved_audio = None;
+        self.live.recording_error = None;
+        self.live.mic_warning = None;
         self.live.anchor = None;
         self.live.lost_banner = None;
         self.live.headphones_dismissed = false;
@@ -253,60 +246,57 @@ impl Ui {
 
     pub(super) fn recording_event(&mut self, update: recording::Update) {
         match update {
-            recording::Update::Started { speaker } => {
-                self.live.recording += 1;
-                if let Some(path) = speaker {
-                    self.source_path = Some(path.with_extension("txt"));
-                }
+            recording::Update::Started(path) => {
+                self.live.recording = true;
+                self.source_path = Some(path.with_extension("txt"));
             }
             recording::Update::Ended { path, warning } => {
-                self.live.recording -= 1;
-                self.live.saved_audio.extend(path);
-                self.live.recording_errors.extend(warning);
+                self.live.recording = false;
+                self.live.saved_audio = path;
+                self.live.recording_error = warning;
             }
-            recording::Update::Unavailable(warning) => self.live.recording_errors.push(warning),
+            recording::Update::Unavailable(warning) => self.live.recording_error = Some(warning),
+            recording::Update::MicUnavailable(warning) => self.live.mic_warning = Some(warning),
         }
         self.live_show_banner();
     }
 
     fn recording_banner(&self, banner: &mut Banner, finished: bool) {
-        if self.live.recording != 0 && !finished {
+        if self.live.recording && !finished {
             banner.text.push_str(" · Đang lưu bản ghi âm.");
         }
-        if !self.live.recording_errors.is_empty() {
-            if !matches!(banner.kind, Kind::Error) {
-                banner.kind = Kind::Warning;
-            }
-            banner
-                .text
-                .push_str(" · Không lưu được toàn bộ bản ghi âm.");
-            let detail = banner.detail.get_or_insert_with(String::new);
-            for error in &self.live.recording_errors {
-                if !detail.is_empty() {
-                    detail.push_str("\r\n");
+        let recording_status = if self.live.saved_audio.is_some() {
+            "Chỉ lưu được một phần bản ghi âm."
+        } else {
+            "Không lưu được bản ghi âm."
+        };
+        for (message, reason) in [
+            (recording_status, self.live.recording_error.as_deref()),
+            (
+                "Micro không khả dụng; không thu giọng của bạn từ micro.",
+                self.live.mic_warning.as_deref(),
+            ),
+        ] {
+            if let Some(reason) = reason {
+                if !matches!(banner.kind, Kind::Error) {
+                    banner.kind = Kind::Warning;
                 }
-                detail.push_str(error);
+                if let Some(text) = banner.text.strip_prefix("✓ ") {
+                    banner.text = text.to_owned();
+                }
+                banner.text.push_str(" · ");
+                banner.text.push_str(message);
+                append_detail(banner, reason);
             }
         }
-        if finished && !self.live.saved_audio.is_empty() {
-            let files = self
-                .live
-                .saved_audio
-                .iter()
-                .filter_map(|p| p.file_name())
-                .map(|n| n.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(", ");
-            banner.text.push_str(&format!(
-                " Đã lưu {files} trong Documents\\Meeting Transcriber."
-            ));
-            let detail = banner.detail.get_or_insert_with(String::new);
-            for path in &self.live.saved_audio {
-                if !detail.is_empty() {
-                    detail.push_str("\r\n");
-                }
-                detail.push_str(&path.to_string_lossy());
+        if let Some(path) = self.live.saved_audio.as_ref().filter(|_| finished) {
+            if let Some(name) = path.file_name() {
+                banner.text.push_str(&format!(
+                    " Đã lưu {} trong Documents\\Meeting Transcriber.",
+                    name.to_string_lossy()
+                ));
             }
+            append_detail(banner, &path.to_string_lossy());
         }
     }
 
@@ -389,13 +379,16 @@ impl Ui {
                 self.live.lost_banner = Some(banner.clone());
                 self.apply_banner(banner);
             }
-            Ok(()) => self.success(if self.live.saved_audio.is_empty() {
+            Ok(()) => self.success(if self.live.saved_audio.is_none() {
                 "✓ Đã dừng. Phần đã chép được giữ lại; chưa xuất tệp nào."
             } else {
                 "✓ Đã dừng. Phần đã chép được giữ lại."
             }),
         }
-        if !self.live.saved_audio.is_empty() || !self.live.recording_errors.is_empty() {
+        if self.live.saved_audio.is_some()
+            || self.live.recording_error.is_some()
+            || self.live.mic_warning.is_some()
+        {
             let mut banner = self.banner.clone();
             self.recording_banner(&mut banner, true);
             self.live.lost_banner = Some(banner.clone());
@@ -405,6 +398,14 @@ impl Ui {
     }
 }
 
+fn append_detail(banner: &mut Banner, text: &str) {
+    let detail = banner.detail.get_or_insert_with(String::new);
+    if !detail.is_empty() {
+        detail.push_str("\r\n");
+    }
+    detail.push_str(text);
+}
+
 impl Ui {
     pub(super) fn refresh_devices(&mut self) {
         self.live_refresh();
@@ -412,10 +413,6 @@ impl Ui {
 
     pub(super) fn source_changed(&mut self) {
         self.live_changed();
-    }
-
-    pub(super) fn live_banner(&mut self) {
-        self.live_show_banner();
     }
 
     pub(super) fn live_start(&mut self) {

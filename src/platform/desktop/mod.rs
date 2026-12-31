@@ -136,7 +136,6 @@ pub(super) struct Ui {
     refresh: HWND,
     subtitles: HWND,
     topmost: HWND,
-    mic: HWND,
     record: HWND,
     language_label: HWND,
     language: HWND,

@@ -186,12 +186,12 @@ mod tests {
             Cue {
                 start_ms: 800,
                 end_ms: 1500,
-                text: "Tôi (micro)".into(),
+                text: "Tôi: Xin chào".into(),
             },
         ];
         assert_eq!(
             desktop_srt(&cues),
-            "1\n00:00:00,800 --> 00:00:01,500\nTôi (micro)\n\n2\n00:00:01,000 --> 00:00:01,800\nLoa\n\n"
+            "1\n00:00:00,800 --> 00:00:01,500\nTôi: Xin chào\n\n2\n00:00:01,000 --> 00:00:01,800\nLoa\n\n"
         );
         assert!(desktop_text(&cues, false).starts_with("[00:00:01] Loa"));
     }

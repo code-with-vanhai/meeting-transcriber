@@ -138,8 +138,7 @@ impl Ui {
             );
             place(self.topmost, width - third, live_y + row + gap, third, row);
             let half = (width - gap) / 2;
-            place(self.mic, 0, live_y + 2 * (row + gap), half, row);
-            place(self.record, half + gap, live_y + 2 * (row + gap), half, row);
+            place(self.record, 0, live_y + 2 * (row + gap), width, row);
             y = live_y + 3 * row + 2 * gap + block;
             place(self.language_label, 0, y, half, row);
             place(self.language, half + gap, y, half, row);
@@ -195,7 +194,7 @@ impl Ui {
         }
     }
 
-    fn controls_all(&self) -> [HWND; 27] {
+    fn controls_all(&self) -> [HWND; 26] {
         [
             self.tips,
             self.tabs,
@@ -207,7 +206,6 @@ impl Ui {
             self.refresh,
             self.subtitles,
             self.topmost,
-            self.mic,
             self.record,
             self.language_label,
             self.language,
