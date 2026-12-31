@@ -46,12 +46,13 @@ pub(super) fn devices() -> io::Result<Vec<Device>> {
 /// `Some(id)` captures the speaker endpoint loopback; `None` the default microphone.
 /// `on_packet` receives absolute QPC 100 ns timestamps, mono 16 kHz samples and the
 /// confirmed gap indicator. It may error to abort on bounded queue overflow.
-pub(super) fn capture(
+pub(super) fn capture<T>(
     id: Option<&str>,
     stop: &AtomicBool,
-    on_packet: impl FnMut(u64, &[i16], bool) -> io::Result<()>,
+    on_started: impl FnOnce() -> T,
+    on_packet: impl FnMut(&mut T, u64, &[i16], bool) -> io::Result<()>,
 ) -> io::Result<()> {
-    stream::capture(id, stop, on_packet)
+    stream::capture(id, stop, on_started, on_packet)
 }
 
 /// QueryPerformanceCounter on the 100 ns timeline of capture timestamps.

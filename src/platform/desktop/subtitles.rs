@@ -1,16 +1,16 @@
 //! Detached read-only subtitle window: two latest finals plus the partial line.
 
-use std::io;
+use std::{cell::Cell, io};
 
 use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            BeginPaint, CreateFontIndirectW, DeleteObject, EndPaint, FillRect, IntersectClipRect,
-            InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, DT_CALCRECT,
-            DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HDC, HFONT,
-            MONITOR_DEFAULTTONULL, PAINTSTRUCT, TRANSPARENT,
+            BeginPaint, CreateFontIndirectW, DeleteObject, EndPaint, FillRect, GetTextMetricsW,
+            IntersectClipRect, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode,
+            SetTextColor, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+            DT_WORDBREAK, HDC, HFONT, MONITOR_DEFAULTTONULL, PAINTSTRUCT, TEXTMETRICW, TRANSPARENT,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::*, WindowsAndMessaging::*},
@@ -35,15 +35,28 @@ struct Sub {
     partial: String,
 }
 
-pub(super) fn is_open(window: HWND) -> bool {
-    // SAFETY: pure query on a possibly stale handle.
-    unsafe { IsWindow(Some(window)).as_bool() }
+thread_local! {
+    // Live identity, not a query on a potentially recycled Win32 handle.
+    static ACTIVE: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
 
-unsafe fn sub(window: HWND) -> &'static mut Sub {
-    // SAFETY: GWLP_USERDATA holds the Box allocated in WM_NCCREATE and freed in
-    // WM_NCDESTROY; the window procedure only runs between those two messages.
-    unsafe { &mut *(GetWindowLongPtrW(window, GWL_USERDATA) as *mut Sub) }
+pub(super) fn is_open(window: HWND) -> bool {
+    window != HWND::default() && ACTIVE.get() == window
+}
+
+pub(super) fn close(window: &mut HWND) {
+    let window = std::mem::take(window);
+    if is_open(window) {
+        // SAFETY: ACTIVE identifies the subtitle window on this UI thread.
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
+    }
+}
+
+unsafe fn sub(window: HWND) -> *mut Sub {
+    // SAFETY: only reads the window slot; callers establish that state is live.
+    unsafe { GetWindowLongPtrW(window, GWL_USERDATA) as *mut Sub }
 }
 
 pub(super) fn open(owner: HWND, lines: [&str; 2], partial: &str) -> io::Result<HWND> {
@@ -120,7 +133,7 @@ pub(super) fn open(owner: HWND, lines: [&str; 2], partial: &str) -> io::Result<H
             let _ = DestroyWindow(window);
         })
         .map_err(io::Error::other)?;
-        sub(window).pin = pin;
+        (*sub(window)).pin = pin;
         pin_position(window);
         #[cfg(feature = "chat-fixture")]
         if std::env::var_os("MEETING_TRANSCRIBER_CHAT_FIXTURE").is_some() {
@@ -176,7 +189,7 @@ pub(super) fn text(window: HWND, lines: [&str; 2], partial: &str) {
     }
     // SAFETY: window is live; strings are copied out before the next message.
     unsafe {
-        let sub = sub(window);
+        let sub = &mut *sub(window);
         sub.lines[0] = lines[0].into();
         sub.lines[1] = lines[1].into();
         if sub.partial != partial {
@@ -192,7 +205,7 @@ pub(super) fn zoom(window: HWND, delta: i32) {
     }
     // SAFETY: window is live; the font is recreated at the new size.
     unsafe {
-        let sub = sub(window);
+        let sub = &mut *sub(window);
         let size = if delta == 0 {
             DEFAULT_SIZE as i32
         } else {
@@ -213,7 +226,7 @@ fn set_topmost(window: HWND, value: bool) {
     }
     // SAFETY: window is live; the flag and the extended style are kept in sync.
     unsafe {
-        sub(window).topmost = value;
+        (*sub(window)).topmost = value;
         settings::write(settings::SUB_TOPMOST, u32::from(value));
         let _ = SetWindowPos(
             window,
@@ -224,15 +237,14 @@ fn set_topmost(window: HWND, value: bool) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-        let _ = InvalidateRect(Some(sub(window).pin), None, false);
+        if is_open(window) {
+            let _ = InvalidateRect(Some((*sub(window)).pin), None, false);
+        }
     }
 }
 
-pub(super) fn save(window: HWND) {
-    if !is_open(window) {
-        return;
-    }
-    // SAFETY: window is live; only its outer rectangle is read.
+fn save(window: HWND) {
+    // SAFETY: WM_DESTROY can still read its own outer rectangle.
     unsafe {
         let mut rect = RECT::default();
         if GetWindowRect(window, &mut rect).is_ok() {
@@ -253,7 +265,7 @@ unsafe fn rebuild_font(window: HWND) {
     // SAFETY: window is live between WM_NCCREATE and WM_NCDESTROY; metrics and
     // font calls only touch this thread's GDI state.
     unsafe {
-        let sub = sub(window);
+        let sub = &mut *sub(window);
         let dpi = GetDpiForWindow(window).max(96) as i32;
         let mut metrics = NONCLIENTMETRICSW {
             cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
@@ -290,14 +302,10 @@ unsafe fn rebuild_font(window: HWND) {
     }
 }
 
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().collect()
-}
-
 unsafe fn pin_position(window: HWND) {
     // SAFETY: called on the live subtitle window; there is no child to move during early creation.
     unsafe {
-        let pin = sub(window).pin;
+        let pin = (*sub(window)).pin;
         if pin.0.is_null() {
             return;
         }
@@ -313,9 +321,12 @@ unsafe fn pin_position(window: HWND) {
 unsafe fn paint(window: HWND) {
     // SAFETY: window is live; hdc stays valid until EndPaint in this function.
     unsafe {
-        let sub = sub(window);
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(window, &mut ps);
+        let Some(sub) = sub(window).as_ref() else {
+            let _ = EndPaint(window, &ps);
+            return;
+        };
         let dpi = GetDpiForWindow(window).max(1);
         let inset = 8 * dpi as i32 / 96;
         // SAFETY: hdc is valid until EndPaint; all buffers live until then.
@@ -348,7 +359,7 @@ unsafe fn paint(window: HWND) {
                 hdc,
                 windows::Win32::Foundation::COLORREF(super::theme::text_color(kind)),
             );
-            let data = wide(text);
+            let data: Vec<_> = text.encode_utf16().collect();
             let mut measured = RECT {
                 top: 0,
                 bottom: 0,
@@ -356,6 +367,18 @@ unsafe fn paint(window: HWND) {
             };
             super::chat_view::draw_text(hdc, &data, &mut measured, wrap | DT_CALCRECT);
             let top = bottom - measured.bottom;
+            if top < rect.top {
+                // Keep wrapping identical, but clip at a full line boundary.
+                let mut metrics = TEXTMETRICW::default();
+                if !GetTextMetricsW(hdc, &mut metrics).as_bool() || metrics.tmHeight <= 0 {
+                    break;
+                }
+                let visible = (bottom - rect.top) / metrics.tmHeight * metrics.tmHeight;
+                if visible == 0 {
+                    break;
+                }
+                IntersectClipRect(hdc, rect.left, bottom - visible, rect.right, bottom);
+            }
             super::chat_view::draw_text(
                 hdc,
                 &data,
@@ -389,6 +412,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 if handled.0 == 0 {
                     return handled;
                 }
+                ACTIVE.set(window);
                 rebuild_font(window);
                 LRESULT(1)
             }
@@ -404,7 +428,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             #[cfg(feature = "chat-fixture")]
             WM_TIMER if wp.0 == 3 => {
-                let partial = &mut sub(window).partial;
+                let partial = &mut (*sub(window)).partial;
                 if partial.len() >= 1600 {
                     partial.clear();
                 }
@@ -420,13 +444,13 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 LRESULT(0)
             }
             WM_COMMAND if wp.0 == 1 => {
-                set_topmost(window, !sub(window).topmost);
+                set_topmost(window, !(*sub(window)).topmost);
                 LRESULT(0)
             }
             WM_DRAWITEM if wp.0 == 1 => {
                 let item = &*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT);
                 let palette = super::chrome::palette();
-                let on = sub(window).topmost;
+                let on = (*sub(window)).topmost;
                 let face = if on {
                     palette.soft
                 } else {
@@ -506,7 +530,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             WM_DESTROY => {
                 save(window);
                 let _ = PostMessageW(
-                    Some(sub(window).owner),
+                    Some((*sub(window)).owner),
                     super::SUBTITLE_CLOSED,
                     WPARAM(0),
                     LPARAM(0),
@@ -514,6 +538,9 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 LRESULT(0)
             }
             WM_NCDESTROY => {
+                if is_open(window) {
+                    ACTIVE.set(HWND::default());
+                }
                 let state = SetWindowLongPtrW(window, GWL_USERDATA, 0) as *mut Sub;
                 if !state.is_null() {
                     let state = Box::from_raw(state);
@@ -537,8 +564,7 @@ unsafe fn menu(window: HWND, at: POINT) {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let state = sub(window);
-        let check = if state.topmost {
+        let check = if (*sub(window)).topmost {
             MF_CHECKED
         } else {
             MF_UNCHECKED
@@ -562,7 +588,7 @@ unsafe fn menu(window: HWND, at: POINT) {
             return;
         }
         match chosen.0 as u32 {
-            1 => set_topmost(window, !sub(window).topmost),
+            1 => set_topmost(window, !(*sub(window)).topmost),
             2 => zoom(window, 1),
             3 => zoom(window, -1),
             4 => zoom(window, 0),

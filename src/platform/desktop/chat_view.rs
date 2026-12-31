@@ -385,7 +385,10 @@ pub(super) fn selected(hwnd: HWND) -> Option<Range<usize>> {
 
 pub(super) fn scrolled_up(hwnd: HWND) -> bool {
     // SAFETY: the transcript's state is live and read only on its owner thread.
-    unsafe { !(*state(hwnd)).following && !(*state(hwnd)).runs.is_empty() }
+    unsafe {
+        let view = &*state(hwnd);
+        !view.following && view.max_y() > 0
+    }
 }
 
 pub(super) fn end(hwnd: HWND) {

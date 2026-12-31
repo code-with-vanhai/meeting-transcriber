@@ -444,11 +444,9 @@ impl Drop for Ui {
         if let Some(job) = self.job.take() {
             job.stop.store(true, Ordering::Relaxed);
         }
-        // SAFETY: the message loop has exited; owned windows and the font go first.
+        subtitles::close(&mut self.sub);
+        // SAFETY: the message loop has exited; destroy controls before deleting their font.
         unsafe {
-            if subtitles::is_open(self.sub) {
-                let _ = DestroyWindow(self.sub);
-            }
             if IsWindow(Some(self.window)).as_bool() {
                 let _ = DestroyWindow(self.window);
             }

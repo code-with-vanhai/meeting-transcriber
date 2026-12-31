@@ -155,6 +155,7 @@ impl Ui {
                     latest = Some(update.partial);
                 }
                 Event::Recording(update) if !file => self.recording_event(update),
+                Event::MicStarted if !file => self.mic_started(),
                 Event::Finished(cues, result, stopped) => {
                     self.settle(&cues);
                     self.finish(result, stopped);
@@ -230,6 +231,7 @@ impl Ui {
         let live = matches!(self.job.as_ref().map(|j| &j.mode), Some(Mode::Live { .. }));
         self.job = None;
         if live {
+            subtitles::close(&mut self.sub);
             self.live_finish(result, stopped);
         } else {
             self.finish_file(result, stopped);
@@ -440,12 +442,9 @@ impl Ui {
             self.closing = true;
             self.stop();
         } else if self.confirm_discard() {
+            subtitles::close(&mut self.sub);
             // SAFETY: this thread owns the window and has no active worker.
             unsafe {
-                if subtitles::is_open(self.sub) {
-                    subtitles::save(self.sub);
-                    let _ = DestroyWindow(self.sub);
-                }
                 let _ = DestroyWindow(self.window);
             }
         }

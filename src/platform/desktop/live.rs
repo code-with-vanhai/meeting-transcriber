@@ -19,6 +19,7 @@ pub(super) struct Live {
     saved_audio: Option<PathBuf>,
     recording_error: Option<String>,
     mic_warning: Option<String>,
+    mic_active: bool,
     recording_gap: bool,
     pub(super) model_missing: bool,
 }
@@ -204,6 +205,7 @@ impl Ui {
         self.live.recording_error = None;
         self.live.recording_gap = false;
         self.live.mic_warning = None;
+        self.live.mic_active = false;
         self.live.anchor = None;
         self.live.lost_banner = None;
         self.live.headphones_dismissed = false;
@@ -211,6 +213,11 @@ impl Ui {
         self.live.clock_second = None;
         self.source_path = Some(source);
         set(self.start, "Bắt đầu");
+        self.live_show_banner();
+    }
+
+    pub(super) fn mic_started(&mut self) {
+        self.live.mic_active = true;
         self.live_show_banner();
     }
 
@@ -233,6 +240,7 @@ impl Ui {
                 self.chat_mark("Bản ghi âm dừng lúc");
             }
             recording::Update::MicUnavailable(warning) => {
+                self.live.mic_active = false;
                 self.live.mic_warning = Some(warning);
                 self.partial[1] = None;
                 self.chat_mark("Mất micro lúc");
@@ -255,7 +263,7 @@ impl Ui {
     fn recording_banner(&self, banner: &mut Banner, finished: bool) {
         if let Some(reason) = &self.live.recording_error {
             let message = if self.live.saved_audio.is_some() {
-                "Chỉ lưu được một phần bản ghi âm."
+                crate::core::recording_status::PARTIAL
             } else if finished {
                 "Không lưu được bản ghi âm; chưa có tệp âm thanh nào được lưu."
             } else {
@@ -355,15 +363,24 @@ impl Ui {
         let hint = if job.stop.load(Ordering::Relaxed) {
             "Đang dừng… giữ phần đã chép."
         } else if self.live.recording_error.is_some() {
-            "Đang chép lời. Không lưu được bản ghi âm."
+            crate::core::recording_status::failure_hint(
+                self.live.saved_audio.is_some(),
+                self.live.mic_active,
+            )
         } else if !self.record_on {
             "Không lưu bản ghi âm."
-        } else if self.live.anchor.is_none() && !self.live.recording {
-            "Đang tải mô hình…"
-        } else if self.mic_unavailable() {
+        } else if self.live.mic_active {
+            if self.live.recording {
+                "Đang lưu bản ghi âm, gồm micro của bạn."
+            } else {
+                "Đang chép cả micro của bạn."
+            }
+        } else if self.live.recording {
             "Đang ghi âm thanh máy tính."
+        } else if self.live.anchor.is_none() {
+            "Đang tải mô hình…"
         } else {
-            "Đang lưu bản ghi âm, gồm micro của bạn."
+            "Đang chép âm thanh máy tính."
         };
         set(self.run_hint, hint);
         COLORS.with(|c| {
@@ -497,16 +514,12 @@ impl Ui {
     }
 
     pub(super) fn toggle_subtitles(&mut self) {
-        // SAFETY: the subtitle window is owned by this thread's main window.
-        unsafe {
-            if subtitles::is_open(self.sub) {
-                subtitles::save(self.sub);
-                let _ = DestroyWindow(self.sub);
-            } else {
-                match subtitles::open(self.window, self.subtitle_lines(), self.partial_text()) {
-                    Ok(window) => self.sub = window,
-                    Err(error) => self.fail("Không mở được phụ đề.", &error.to_string()),
-                }
+        if subtitles::is_open(self.sub) {
+            subtitles::close(&mut self.sub);
+        } else {
+            match subtitles::open(self.window, self.subtitle_lines(), self.partial_text()) {
+                Ok(window) => self.sub = window,
+                Err(error) => self.fail("Không mở được phụ đề.", &error.to_string()),
             }
         }
         self.controls();

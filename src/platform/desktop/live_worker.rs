@@ -17,7 +17,7 @@ use crate::{
     core::{
         live_delivery::{capture_result, drain_tail, preserve_tail, stop_microphone, Update},
         live_time::{AudioBudget, Timeline},
-        recording::{arm, Input, Request},
+        recording::{Input, Request},
         Cue,
     },
     platform::{
@@ -60,33 +60,38 @@ impl<'scope> Channel<'scope> {
         stop: &'scope AtomicBool,
         queued: &'scope AudioBudget,
         wake: &'scope SyncSender<()>,
-        mut recording: Input,
+        on_started: impl FnOnce() -> Input + Send + 'scope,
     ) -> Self {
         let (send, inbox) = mpsc::sync_channel(QUEUE);
         let handle = scope.spawn(move || {
-            let result = live_capture::capture(id, stop, |time, samples, discontinuity| {
-                let n = samples.len() as u64;
-                if !queued.reserve(n) {
-                    return Err(overload());
-                }
-                send.try_send(Packet {
-                    time,
-                    samples: samples.to_vec(),
-                    discontinuity,
-                })
-                .map_err(|error| {
-                    queued.release(n);
-                    match error {
-                        mpsc::TrySendError::Full(_) => overload(),
-                        mpsc::TrySendError::Disconnected(_) => {
-                            io::Error::new(io::ErrorKind::Interrupted, "Phiên chép đã đóng.")
-                        }
+            let result = live_capture::capture(
+                id,
+                stop,
+                on_started,
+                |recording, time, samples, discontinuity| {
+                    let n = samples.len() as u64;
+                    if !queued.reserve(n) {
+                        return Err(overload());
                     }
-                })?;
-                recording.packet(time, samples);
-                let _ = wake.try_send(());
-                Ok(())
-            });
+                    send.try_send(Packet {
+                        time,
+                        samples: samples.to_vec(),
+                        discontinuity,
+                    })
+                    .map_err(|error| {
+                        queued.release(n);
+                        match error {
+                            mpsc::TrySendError::Full(_) => overload(),
+                            mpsc::TrySendError::Disconnected(_) => {
+                                io::Error::new(io::ErrorKind::Interrupted, "Phiên chép đã đóng.")
+                            }
+                        }
+                    })?;
+                    recording.packet(time, samples);
+                    let _ = wake.try_send(());
+                    Ok(())
+                },
+            );
             drop(send);
             let _ = wake.try_send(());
             result
@@ -178,24 +183,14 @@ impl<'a> Feed<'a> {
     }
 
     fn packet(&mut self, packet: Packet) -> io::Result<()> {
-        let (pad, trim) = match self.time.padding_for_packet(packet.time) {
-            Some(pad) => (pad, 0),
-            None => {
-                // A stalled endpoint can deliver old PCM after idle was
-                // committed. Keep only the part still on the open timeline.
-                let trim = self
-                    .time
-                    .late_samples(packet.time)
-                    .min(packet.samples.len() as u64);
-                self.gaps += 1;
-                if trim == packet.samples.len() as u64 {
-                    return Ok(());
-                }
-                (0, trim as usize)
-            }
-        };
-        if packet.discontinuity && self.packets != 0 {
-            self.gaps += 1;
+        let (pad, trim, gap) = self.time.align_packet(
+            packet.time,
+            packet.samples.len(),
+            packet.discontinuity && self.packets != 0,
+        );
+        self.gaps += u64::from(gap);
+        if trim == packet.samples.len() {
+            return Ok(());
         }
         self.packets += 1;
         self.silence(pad)?;
@@ -360,24 +355,27 @@ fn recognize(
     let mut cues = Vec::new();
     let (wake, ready) = mpsc::sync_channel(1);
     let result = thread::scope(|scope| {
-        let inputs = arm(recording, |request, inbox, mic_inbox| {
-            thread::Builder::new()
-                .name("recording".into())
-                .spawn_scoped(scope, move || {
-                    recording::run(request, origin, inbox, mic_inbox, tx)
-                })
-                .map(drop)
+        // Only a successfully started speaker can arm the writer or release the mic input.
+        let (speaker_started, wait_for_speaker) = mpsc::sync_channel(1);
+        let speaker = Channel::start(scope, Some(id), stop, &speaker_queued, &wake, move || {
+            if stop.load(Relaxed) {
+                return Input::default();
+            }
+            let (speaker_input, mic_input) = recording::start(scope, recording, origin, tx);
+            let _ = speaker_started.send(mic_input);
+            speaker_input
         });
-        let (speaker_input, mic_input) = inputs.unwrap_or_else(|error| {
-            let _ = tx.send(Event::Recording(recording::Update::Unavailable(
-                error.to_string(),
-            )));
-            (Input::default(), Input::default())
+        let Ok(mic_input) = wait_for_speaker.recv() else {
+            let result = speaker.join().result;
+            let stopped = result.is_ok() && stop.load(Relaxed);
+            return (result, stopped);
+        };
+        let mut microphone = mic_feed.as_ref().map(|_| {
+            Channel::start(scope, None, stop, &mic_queued, &wake, move || {
+                let _ = tx.send(Event::MicStarted);
+                mic_input
+            })
         });
-        let speaker = Channel::start(scope, Some(id), stop, &speaker_queued, &wake, speaker_input);
-        let mut microphone = mic_feed
-            .as_ref()
-            .map(|_| Channel::start(scope, None, stop, &mic_queued, &wake, mic_input));
         let mut live = Live {
             updates,
             cues: &mut cues,

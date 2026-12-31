@@ -14,7 +14,7 @@ use windows::{
 
 use super::{super::live_capture, worker::Event};
 use crate::core::recording::{
-    mp4::Mp4, Inbox, Mixer, Output, Request, BYTES_PER_SECOND, FRAME, RATE,
+    arm, mp4::Mp4, Inbox, Input, Mixer, Output, Request, BYTES_PER_SECOND, FRAME, RATE,
 };
 
 // wmcodecdsp.h; the Windows bindings don't expose this coclass.
@@ -32,13 +32,25 @@ pub(super) enum Update {
     Gap,
 }
 
-pub(super) fn run(
-    request: Request,
+pub(super) fn start<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    request: Option<Request>,
     origin: u64,
-    speaker: Inbox,
-    mic: Inbox,
-    tx: &SyncSender<Event>,
-) {
+    tx: &'scope SyncSender<Event>,
+) -> (Input, Input) {
+    arm(request, |request, inbox, mic_inbox| {
+        thread::Builder::new()
+            .name("recording".into())
+            .spawn_scoped(scope, move || run(request, origin, inbox, mic_inbox, tx))
+            .map(drop)
+    })
+    .unwrap_or_else(|error| {
+        let _ = tx.send(Event::Recording(Update::Unavailable(error.to_string())));
+        (Input::default(), Input::default())
+    })
+}
+
+fn run(request: Request, origin: u64, speaker: Inbox, mic: Inbox, tx: &SyncSender<Event>) {
     let report = |update| {
         let _ = tx.send(Event::Recording(update));
     };

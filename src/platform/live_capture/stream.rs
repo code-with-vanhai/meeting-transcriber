@@ -40,10 +40,11 @@ impl Drop for Event {
     }
 }
 
-pub(super) fn capture(
+pub(super) fn capture<T>(
     id: Option<&str>,
     stop: &AtomicBool,
-    mut on_packet: impl FnMut(u64, &[i16], bool) -> io::Result<()>,
+    on_started: impl FnOnce() -> T,
+    mut on_packet: impl FnMut(&mut T, u64, &[i16], bool) -> io::Result<()>,
 ) -> io::Result<()> {
     let _apartment = Apartment::enter()?;
     let enumerator = super::enumerator().map_err(io::Error::other)?;
@@ -117,7 +118,14 @@ pub(super) fn capture(
     }
     // SAFETY: Client, event and capture service are initialized and alive.
     unsafe { client.Start() }.map_err(stream_error)?;
-    let outcome = run(&stream, ready.0, stop, &shared, &mut on_packet);
+    let mut state = on_started();
+    let outcome = run(
+        &stream,
+        ready.0,
+        stop,
+        &shared,
+        &mut |time, samples, lost| on_packet(&mut state, time, samples, lost),
+    );
     // SAFETY: Start succeeded and no capture buffer remains checked out.
     let stopped = unsafe { client.Stop() }.map_err(stream_error);
     outcome.and(stopped)

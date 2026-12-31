@@ -2,6 +2,16 @@ use super::*;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
 impl Ui {
+    fn layout_chat(&self, dpi: u32, old_font: Option<HFONT>) {
+        chat_view::layout(self.edit, self.font, dpi as i32);
+        if let Some(old_font) = old_font.filter(|font| !font.0.is_null()) {
+            // SAFETY: all controls and the transcript now use self.font.
+            unsafe {
+                let _ = DeleteObject(old_font.into());
+            }
+        }
+    }
+
     pub(super) fn layout(&mut self, font_changed: bool) {
         // SAFETY: controls are owned by the UI thread, Win32 output buffers are
         // writable locals, and font replacement keeps the old handle live until
@@ -9,6 +19,7 @@ impl Ui {
         unsafe {
             let dpi = GetDpiForWindow(self.window).max(1);
             let dip = |n: i32| n * dpi as i32 / 96;
+            let mut old_font = None;
             if font_changed {
                 let mut scale = 100_u32;
                 let mut bytes = size_of::<u32>() as u32;
@@ -46,10 +57,7 @@ impl Ui {
                         for control in self.controls_all() {
                             send(control, WM_SETFONT, font.0 as usize, 1);
                         }
-                        if !self.font.0.is_null() {
-                            let _ = DeleteObject(self.font.into());
-                        }
-                        self.font = font;
+                        old_font = Some(std::mem::replace(&mut self.font, font));
                         self.font_height = metrics.lfMessageFont.lfHeight.abs();
                     }
                 }
@@ -69,6 +77,9 @@ impl Ui {
             let minimum_width = dip(420).max(dip(420) * self.text_scale / 100);
             MIN_TRACK.set((minimum_width, minimum_height));
             if IsIconic(self.window).as_bool() {
+                if old_font.is_some() {
+                    self.layout_chat(dpi, old_font);
+                }
                 return;
             }
             let mut rect = RECT::default();
@@ -218,7 +229,7 @@ impl Ui {
                 (list_bottom - header).max(1),
                 false,
             );
-            chat_view::layout(self.edit, self.font, dpi as i32);
+            self.layout_chat(dpi, old_font);
 
             let util_top = bar_top + end_diameter / 2;
             let unit = (width - 3 * gap) * 2 / 9;

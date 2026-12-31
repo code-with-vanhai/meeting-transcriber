@@ -34,6 +34,7 @@ impl AudioBudget {
 pub(crate) const TICKS_PER_SAMPLE: u64 = 625; // 16 kHz on the WASAPI 100 ns clock.
 pub(crate) const SILENCE_GUARD: u64 = 5_000_000; // Leave 500 ms for a packet still in flight.
 const TIMESTAMP_JITTER: u64 = 32; // 2 ms; keep samples rather than trimming them.
+const DRIFT_TRIM: u64 = 64; // Up to 4 ms of overlap can be clock drift.
 
 /// A flagged time jump between active packets is evidence of lost audio. A
 /// silent packet or an idle endpoint restarting is not.
@@ -55,15 +56,15 @@ impl Timeline {
         time.saturating_sub(self.origin) / TICKS_PER_SAMPLE
     }
 
-    pub(crate) fn padding_for_packet(&self, time: u64) -> Option<u64> {
+    /// Returns (silence to pad, leading samples to trim, interruption).
+    pub(crate) fn align_packet(&self, time: u64, len: usize, lost: bool) -> (u64, usize, bool) {
         let target = self.sample_at(time);
-        (self.fed.saturating_sub(target) <= TIMESTAMP_JITTER)
-            .then(|| target.saturating_sub(self.fed))
-    }
-
-    #[cfg(all(windows, feature = "desktop"))]
-    pub(crate) fn late_samples(&self, time: u64) -> u64 {
-        self.fed.saturating_sub(self.sample_at(time))
+        let overlap = self.fed.saturating_sub(target);
+        if overlap <= TIMESTAMP_JITTER {
+            return (target.saturating_sub(self.fed), 0, lost);
+        }
+        let trim = overlap.min(len as u64) as usize;
+        (0, trim, lost || overlap > DRIFT_TRIM || trim == len)
     }
 
     pub(crate) fn padding_for_idle(&self, now: u64) -> u64 {
@@ -112,14 +113,23 @@ mod tests {
         let origin = 10_000_000;
         let mut speaker = Timeline::new(origin);
         let mic = Timeline::new(origin);
-        assert_eq!(speaker.padding_for_packet(origin + 625), Some(1));
-        assert_eq!(mic.padding_for_packet(origin + 400_000), Some(640));
+        assert_eq!(
+            speaker.align_packet(origin + 625, 160, false),
+            (1, 0, false)
+        );
+        assert_eq!(
+            mic.align_packet(origin + 400_000, 160, false),
+            (640, 0, false)
+        );
         assert_eq!(speaker.padding_for_idle(origin + 2_900_000), 0);
         let pad = speaker.padding_for_idle(origin + 7_000_000);
         assert_eq!(pad, 3200);
         speaker.advance(pad);
         assert_eq!(speaker.fed_ms(), 200);
-        assert_eq!(speaker.padding_for_packet(origin + 2_400_000), Some(640));
+        assert_eq!(
+            speaker.align_packet(origin + 2_400_000, 160, false),
+            (640, 0, false)
+        );
     }
 
     #[test]
@@ -128,14 +138,33 @@ mod tests {
         let mut mic = Timeline::new(origin);
         let now = origin + 20_000_000;
         mic.advance(mic.padding_for_idle(now));
-        assert_eq!(mic.padding_for_packet(now - 3_500_000), Some(2400));
+        assert_eq!(
+            mic.align_packet(now - 3_500_000, 160, false),
+            (2400, 0, false)
+        );
     }
 
     #[test]
-    fn overlapping_late_packet_is_not_silently_truncated() {
-        let mut speaker = Timeline::new(10_000_000);
+    fn reports_real_loss_with_or_without_timestamp_overlap() {
+        let mut speaker = Timeline::new(0);
         speaker.advance(3200);
-        assert_eq!(speaker.padding_for_packet(12_000_000 - 625), Some(0));
-        assert_eq!(speaker.padding_for_packet(11_000_000), None);
+        assert_eq!(speaker.align_packet(2_000_000, 160, true), (0, 0, true));
+        assert_eq!(speaker.align_packet(1_975_000, 160, true), (0, 40, true));
+        assert_eq!(speaker.align_packet(1_950_000, 160, false), (0, 80, true));
+        assert_eq!(speaker.align_packet(1_900_000, 160, false), (0, 160, true));
+        assert_eq!(speaker.align_packet(1_975_000, 40, false), (0, 40, true));
+    }
+
+    #[test]
+    fn continuous_audio_at_100_ppm_faster_trims_without_warning() {
+        let mut time = Timeline::new(0);
+        let mut trimmed = 0;
+        for packet in 0..6000 {
+            let (pad, trim, gap) = time.align_packet(packet * 99_990, 160, false);
+            assert!(!gap, "packet {packet}");
+            trimmed += trim;
+            time.advance(pad + (160 - trim) as u64);
+        }
+        assert!(trimmed > 0);
     }
 }

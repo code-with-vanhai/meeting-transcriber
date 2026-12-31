@@ -133,7 +133,12 @@ impl Ui {
                     self.run_aux(aux);
                 }
             }
-            x if x == SUBTITLE_CLOSED as usize => self.controls(),
+            x if x == SUBTITLE_CLOSED as usize => {
+                if !subtitles::is_open(self.sub) {
+                    self.sub = HWND::default();
+                    self.controls();
+                }
+            }
             x if x == WM_CLOSE as usize => self.close(),
             x if x == WM_SIZE as usize => {
                 LAYOUT_PENDING.set(false);
@@ -193,13 +198,8 @@ impl Ui {
                 Tab::Live => "Bắt đầu",
             },
         );
-        // SAFETY: both windows are owned by this UI thread; DestroyWindow
-        // saves the subtitle settings through its WM_DESTROY handler.
-        unsafe {
-            if tab == Tab::File && subtitles::is_open(self.sub) {
-                let _ = DestroyWindow(self.sub);
-                self.sub = HWND::default();
-            }
+        if tab == Tab::File {
+            subtitles::close(&mut self.sub);
         }
         settings::write(settings::TAB, u32::from(tab == Tab::Live));
         if tab == Tab::Live {
