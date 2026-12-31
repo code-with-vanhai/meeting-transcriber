@@ -3,7 +3,7 @@ use super::*;
 const ORIGIN: u64 = 10_000_000;
 
 fn at(sample: u64) -> u64 {
-    ORIGIN + sample * TICKS_PER_SAMPLE
+    ORIGIN + pcm48::ticks(sample)
 }
 
 fn mixer() -> (Input, Input, Mixer) {
@@ -41,10 +41,27 @@ fn mix_preserves_solo_level_and_limits_overlap_without_wrap() {
 }
 
 #[test]
+fn recorder_preserves_an_11khz_tone_and_gated_mic_is_digital_silence() {
+    let (speaker, mut mic, mut mixer) = mixer();
+    let tone: Vec<i16> = (0..480)
+        .map(|i| (12_000.0 * (std::f64::consts::TAU * 11_000.0 * i as f64 / 48_000.0).sin()) as i16)
+        .collect();
+    mic.packet(at(0), &tone);
+    let mut muted = tone.clone();
+    pcm48::gate(&mut muted, true);
+    mic.packet(at(480), &muted);
+    drop((speaker, mic));
+    let mut pcm = [0; 960];
+    assert_eq!(mixer.poll(at(960), &mut pcm), Some(960));
+    assert_eq!(&pcm[..480], tone);
+    assert_eq!(&pcm[480..], &[0; 480]);
+}
+
+#[test]
 fn mixer_keeps_only_samples_at_or_after_the_origin() {
     let (mut speaker, mic, mut mixer) = mixer();
-    speaker.packet(ORIGIN - 4 * TICKS_PER_SAMPLE, &[900; 4]);
-    speaker.packet(ORIGIN - 2 * TICKS_PER_SAMPLE, &[900, 900, 100, 200]);
+    speaker.packet(ORIGIN - pcm48::ticks(4), &[900; 4]);
+    speaker.packet(ORIGIN - pcm48::ticks(2), &[900, 900, 100, 200]);
     speaker.packet(at(2), &[300, 400]);
     drop((speaker, mic));
     let mut block = [0; 4];
@@ -83,7 +100,7 @@ fn stalled_source_cannot_shift_speaker_or_end_recording_on_late_arrival() {
     let (mut speaker, mut mic, mut mixer) = mixer();
     speaker.packet(at(0), &[800; 4]);
     let mut block = [0; 4];
-    let after_guard = ORIGIN + MIC_SILENCE_GUARD + 10 * TICKS_PER_SAMPLE;
+    let after_guard = ORIGIN + MIC_SILENCE_GUARD + pcm48::ticks(10);
     assert_eq!(mixer.poll(after_guard, &mut block), Some(4));
     assert_eq!(block, [800; 4]);
     mic.packet(at(0), &[24_000; 3]); // completely stale
@@ -98,7 +115,7 @@ fn long_clock_jump_is_bounded_per_poll_and_a_delayed_packet_still_fits() {
     let (mut speaker, mic, mut mixer) = mixer();
     // One hour of silence becomes one 100 ms block, not an hour of encoding.
     let mut block = [1; 1600];
-    let now = at(3600 * 16_000);
+    let now = at(3600 * u64::from(RATE));
     assert_eq!(mixer.poll(now, &mut block), Some(1600));
     assert_eq!(block, [0; 1600]);
     speaker.packet(at(1601), &[800]);
@@ -115,7 +132,7 @@ fn recording_queue_survives_fifteen_seconds_of_writer_stall_and_bounds_overload(
     }
     assert!(!mixer.overflowed());
     let mut block = [0; 1600];
-    assert_eq!(mixer.poll(at(250_000), &mut block), Some(1600));
+    assert_eq!(mixer.poll(at(750_000), &mut block), Some(1600));
     assert_eq!(block, [800; 1600]);
     for n in 1500..1800 {
         s.packet(at(n * 160), &[800; 160]);

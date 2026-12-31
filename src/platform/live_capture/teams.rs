@@ -33,7 +33,7 @@ use windows::{
 
 use super::{now, sessions, Apartment};
 use crate::core::{
-    live_time::TICKS_PER_SAMPLE,
+    pcm48,
     teams_mic::{parse, Admission, Call, Endpoints, Reading, Signal, Source, State, LIMIT},
 };
 
@@ -145,7 +145,7 @@ impl ProbeMetrics {
             write!(
                 output,
                 " {prefix}_{reason}_ms={}",
-                samples.load(Relaxed) * TICKS_PER_SAMPLE / 10_000
+                pcm48::ticks(samples.load(Relaxed)) / 10_000
             )?;
         }
         Ok(())

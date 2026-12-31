@@ -18,8 +18,9 @@ use super::{load, Event, LiveUpdates};
 use crate::{
     core::{
         live_delivery::{capture_result, drain_tail, preserve_tail, stop_microphone, Update},
-        live_time::{AudioBudget, Timeline, MIC_SILENCE_GUARD, SILENCE_GUARD, TICKS_PER_SAMPLE},
-        recording::{Input, Request},
+        live_time::{AudioBudget, Timeline, MIC_SILENCE_GUARD, SILENCE_GUARD},
+        pcm48::{self, Decimator},
+        recording::{Input, Request, RATE as RECORD_RATE},
         teams_mic::{admit_timestamp, bracket, display_state, Admission, MicRetry, State, LIMIT},
         Cue,
     },
@@ -39,7 +40,7 @@ const MIC_BATCH: usize = 16;
 const TICK: Duration = Duration::from_millis(40);
 const STOP_GRACE: Duration = Duration::from_millis(750);
 const MIC_STOP_GRACE: Duration = Duration::from_millis(MIC_SILENCE_GUARD / 10_000);
-const MIC_PENDING_SAMPLES: usize = (MIC_SILENCE_GUARD / TICKS_PER_SAMPLE) as usize;
+const MIC_PENDING_SAMPLES: usize = (MIC_SILENCE_GUARD * RECORD_RATE as u64 / 10_000_000) as usize;
 const MIC_PENDING_PACKETS: usize = 1024;
 const UI: Duration = Duration::from_millis(250);
 const METRICS: Duration = Duration::from_secs(1);
@@ -103,7 +104,7 @@ impl<'a> MicGate<'a> {
         while let Some(packet) = self.pending.front() {
             let end = packet
                 .time
-                .saturating_add(packet.samples.len() as u64 * TICKS_PER_SAMPLE);
+                .saturating_add(pcm48::end_ticks(packet.samples.len() as u64));
             let decision = if changed {
                 Some(Admission::Route)
             } else if !admit_timestamp(state, packet.timestamp_error) {
@@ -132,9 +133,7 @@ impl<'a> MicGate<'a> {
             self.pending_samples -= packet.samples.len();
             self.monitor.record_audio(decision, packet.samples.len());
             packet.withheld = decision != Admission::Admitted;
-            if packet.withheld {
-                packet.samples.fill(0);
-            }
+            pcm48::gate(&mut packet.samples, packet.withheld);
             emit(packet)?;
         }
         Ok(changed)
@@ -167,7 +166,7 @@ fn capture_mic(
         let mut name = None;
         let mut delivered = false;
         let mut pipeline_error = None;
-        let result = live_capture::capture(Source::Mic(&route), stop, |event| {
+        let result = live_capture::capture(Source::Mic(&route), RECORD_RATE, stop, |event| {
             match event {
                 CaptureEvent::Started(device) => name = device,
                 CaptureEvent::Packet {
@@ -235,7 +234,7 @@ fn capture_mic(
 }
 
 enum ChannelSource<'a> {
-    Speaker(&'a str),
+    Speaker(&'a str, bool),
     Mic(MicGate<'a>, &'a SyncSender<Event>),
 }
 
@@ -256,13 +255,30 @@ impl<'scope> Channel<'scope> {
     ) -> Self {
         let (send, inbox) = mpsc::sync_channel(QUEUE);
         let handle = scope.spawn(move || {
-            let enqueue = |recording: &mut Input, packet: Packet| {
+            let mut converter = match &source {
+                ChannelSource::Speaker(_, false) => None,
+                _ => Some(Decimator::default()),
+            };
+            let mut enqueue = |recording: &mut Input, mut packet: Packet| {
+                if let Some(converter) = &mut converter {
+                    if packet.samples.is_empty() {
+                        *converter = Decimator::default();
+                    } else {
+                        // The original, already-gated 48 kHz PCM goes only to the writer.
+                        recording.packet(packet.time, &packet.samples);
+                        if packet.withheld || packet.discontinuity {
+                            converter.reset_history();
+                        }
+                        let first = converter.process(&mut packet.samples);
+                        if packet.samples.is_empty() {
+                            return Ok(());
+                        }
+                        packet.time += pcm48::ticks(first as u64);
+                    }
+                }
                 let n = packet.samples.len() as u64;
                 if !queued.reserve(n) {
                     return Err(overload());
-                }
-                if !packet.samples.is_empty() {
-                    recording.packet(packet.time, &packet.samples);
                 }
                 send.try_send(packet).map_err(|error| {
                     queued.release(n);
@@ -281,10 +297,15 @@ impl<'scope> Channel<'scope> {
                     let mut recording = on_started();
                     capture_mic(gate, stop, tx, |packet| enqueue(&mut recording, packet))
                 }
-                ChannelSource::Speaker(id) => {
+                ChannelSource::Speaker(id, recording_enabled) => {
                     let mut start = Some(on_started);
                     let mut recording = Input::default();
-                    live_capture::capture(Source::Speaker(id), stop, |event| {
+                    let rate = if recording_enabled {
+                        RECORD_RATE
+                    } else {
+                        live_capture::RATE
+                    };
+                    live_capture::capture(Source::Speaker(id), rate, stop, |event| {
                         match event {
                             CaptureEvent::Started(_) => {
                                 if let Some(start) = start.take() {
@@ -619,8 +640,12 @@ fn recognize(
     tx: &SyncSender<Event>,
 ) -> io::Result<Outcome> {
     let models = load(lang)?;
-    let mut metrics = Metrics::open(recording.is_some())?;
+    let recording_enabled = recording.is_some();
+    let mut metrics = Metrics::open(recording_enabled)?;
     let origin = live_capture::now()?;
+    if let Some(metrics) = &mut metrics {
+        writeln!(metrics.file, "audio_origin_qpc_100ns={origin}")?;
+    }
     let mut speaker_feed = Feed::new(Recognizer::new(&models, lang, true)?, origin, "");
     let mut mic_feed = recording
         .as_ref()
@@ -638,7 +663,7 @@ fn recognize(
         let (speaker_started, wait_for_speaker) = mpsc::sync_channel(1);
         let speaker = Channel::start(
             scope,
-            ChannelSource::Speaker(id),
+            ChannelSource::Speaker(id, recording_enabled),
             stop,
             &speaker_queued,
             &wake,

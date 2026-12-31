@@ -22,14 +22,12 @@ use windows::{
 
 use super::{
     notify::{self, Shared},
-    Apartment, RATE,
+    Apartment,
 };
 
 /// Shared-mode buffer: event-driven loopback needs an explicit duration on some builds.
 const BUFFER: i64 = 1_000_000;
 const WAIT: Duration = Duration::from_millis(50);
-/// 100 ns per sample at RATE.
-const SAMPLE_TICKS: u64 = 10_000_000 / RATE as u64;
 
 struct Event(HANDLE);
 
@@ -59,6 +57,7 @@ pub(in crate::platform) enum CaptureEvent<'a> {
 /// Callbacks return false to close this stream without stopping the live session.
 pub(in crate::platform) fn capture(
     source: Source<'_>,
+    rate: u32,
     stop: &AtomicBool,
     mut event: impl FnMut(CaptureEvent<'_>) -> io::Result<bool>,
 ) -> io::Result<()> {
@@ -101,8 +100,8 @@ pub(in crate::platform) fn capture(
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
         nChannels: 1,
-        nSamplesPerSec: RATE,
-        nAvgBytesPerSec: RATE * 2,
+        nSamplesPerSec: rate,
+        nAvgBytesPerSec: rate * 2,
         nBlockAlign: 2,
         wBitsPerSample: 16,
         cbSize: 0,
@@ -135,7 +134,7 @@ pub(in crate::platform) fn capture(
     };
     let outcome = event(CaptureEvent::Started(name)).and_then(|run_stream| {
         if run_stream {
-            run(&stream, ready.0, stop, &shared, &mut event)
+            run(&stream, ready.0, stop, &shared, rate, &mut event)
         } else {
             Ok(())
         }
@@ -156,6 +155,7 @@ fn run(
     ready: HANDLE,
     stop: &AtomicBool,
     shared: &Shared,
+    rate: u32,
     event: &mut impl FnMut(CaptureEvent<'_>) -> io::Result<bool>,
 ) -> io::Result<()> {
     let mut samples = Vec::new();
@@ -172,7 +172,7 @@ fn run(
         }
         // Also poll on timeout so an endpoint that stops signaling cannot hide invalidation.
         if state.0 == 0 || state == WAIT_TIMEOUT {
-            drain(stream, &mut samples, &mut previous, event)?;
+            drain(stream, &mut samples, &mut previous, rate, event)?;
         }
     }
 }
@@ -182,6 +182,7 @@ fn drain(
     stream: &IAudioCaptureClient,
     samples: &mut Vec<i16>,
     previous: &mut (u64, bool),
+    rate: u32,
     event: &mut impl FnMut(CaptureEvent<'_>) -> io::Result<bool>,
 ) -> io::Result<()> {
     loop {
@@ -220,7 +221,7 @@ fn drain(
                 "Thiết bị trả về gói âm thanh không có dữ liệu.",
             ));
         }
-        let duration = frames as u64 * SAMPLE_TICKS;
+        let duration = frames as u64 * 10_000_000 / u64::from(rate);
         // Trust a valid device QPC rather than chaining nominal frame durations:
         // a faster device clock would otherwise move that source progressively late.
         let timestamp_error = has(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR);

@@ -10,7 +10,10 @@ use std::{
     },
 };
 
-use super::live_time::{trim_before_origin, MIC_SILENCE_GUARD, SILENCE_GUARD, TICKS_PER_SAMPLE};
+use super::{
+    live_time::{MIC_SILENCE_GUARD, SILENCE_GUARD},
+    pcm48,
+};
 
 pub(crate) mod mp4;
 
@@ -117,8 +120,10 @@ impl Source {
         for _ in 0..16 {
             match self.inbox.receiver.try_recv() {
                 Ok(packet) => {
-                    let trim = trim_before_origin(origin, packet.time, packet.samples.len());
-                    let start = sample_at(origin, packet.time + trim as u64 * TICKS_PER_SAMPLE);
+                    let trim = (origin.saturating_sub(packet.time) * u64::from(RATE))
+                        .div_ceil(10_000_000)
+                        .min(packet.samples.len() as u64) as usize;
+                    let start = sample_at(origin, packet.time + pcm48::ticks(trim as u64));
                     let end = start + (packet.samples.len() - trim) as u64;
                     if trim < packet.samples.len() && end > cursor {
                         self.pending = Some((start, trim, packet.samples));
@@ -147,7 +152,7 @@ impl Source {
 }
 
 fn sample_at(origin: u64, time: u64) -> u64 {
-    time.saturating_sub(origin) / TICKS_PER_SAMPLE
+    pcm48::samples_at(time.saturating_sub(origin))
 }
 
 pub(crate) struct Mixer {

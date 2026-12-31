@@ -79,7 +79,7 @@ fn write_session(request: Request, mut mixer: Mixer, report: &impl Fn(Update)) -
     report(Update::Started(path.clone()));
     let mut warned = false;
     let encode = (|| {
-        let mut block = [0; 1600];
+        let mut block = [0; RATE as usize / 10];
         loop {
             if !warned && mixer.overflowed() {
                 report(Update::Gap);
@@ -130,7 +130,6 @@ struct Encoder {
     transform: IMFTransform,
     out_buffer: Option<IMFSample>,
     pcm: Vec<i16>,
-    prev: i32,
     sent: i64,
 }
 
@@ -169,28 +168,19 @@ impl Encoder {
                 transform,
                 out_buffer,
                 pcm: Vec::with_capacity(PCM_BLOCK),
-                prev: 0,
                 sent: 0,
             })
         }
     }
 
-    fn write(&mut self, input: &[i16], mp4: &mut Mp4) -> io::Result<()> {
-        // Exact 3:1 upsampling with continuous linear interpolation; phase and
-        // frame counts do not depend on packet/fragment boundaries.
-        for &sample in input {
-            let current = i32::from(sample);
-            for value in [
-                (2 * self.prev + current) / 3,
-                (self.prev + 2 * current) / 3,
-                current,
-            ] {
-                self.pcm.push(value as i16);
-                if self.pcm.len() == PCM_BLOCK {
-                    self.submit(mp4)?;
-                }
+    fn write(&mut self, mut input: &[i16], mp4: &mut Mp4) -> io::Result<()> {
+        while !input.is_empty() {
+            let count = input.len().min(PCM_BLOCK - self.pcm.len());
+            self.pcm.extend_from_slice(&input[..count]);
+            input = &input[count..];
+            if self.pcm.len() == PCM_BLOCK {
+                self.submit(mp4)?;
             }
-            self.prev = current;
         }
         Ok(())
     }
