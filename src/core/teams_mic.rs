@@ -130,7 +130,7 @@ impl Call {
 
 // The maximum time we will hold audio waiting for the second reading, and the
 // maximum span of a usable bracket, both on the WASAPI 100 ns clock.
-pub(crate) const LIMIT: u64 = 7_500_000;
+pub(crate) const LIMIT: u64 = 10_750_000;
 
 #[derive(Default)]
 pub(crate) struct Endpoints {
@@ -735,6 +735,60 @@ mod tests {
             display_state(muted[..3].iter().rev().copied(), missing.end),
             State::Muted
         );
+    }
+
+    #[test]
+    fn hai_pc_0594624a_replay_preserves_live_and_rejects_transitions() {
+        let mut lines = include_str!("teams_replay_0594624a.txt").lines();
+        let origin = lines
+            .next()
+            .and_then(|line| line.parse::<i64>().ok())
+            .unwrap_or_default();
+        let reads: Vec<_> = lines
+            .map(|line| {
+                let mut fields = line.split_whitespace();
+                let start = fields
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_default();
+                let end = fields
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_default();
+                let state = match fields.next() {
+                    Some("Live") => State::Live,
+                    Some("Muted") => State::Muted,
+                    Some("Ended") => State::Ended,
+                    other => panic!("unexpected replay state {other:?}"),
+                };
+                Reading { start, end, state }
+            })
+            .collect();
+        assert_eq!(reads.len(), 741);
+        let mut max_live = 0;
+        let mut rejected = 0;
+        for start in (origin.rem_euclid(100_000) as u64..reads[740].start).step_by(100_000) {
+            let end = start + 100_000;
+            let left = reads.partition_point(|read| read.end <= start);
+            let right = reads.partition_point(|read| read.start < end);
+            if left == 0 || right == reads.len() {
+                continue;
+            }
+            let bracket_reads = &reads[left - 1..=right];
+            let actual = bracket(bracket_reads.iter().copied(), start, end, reads[right].end);
+            if bracket_reads.iter().all(|read| read.state == State::Live) {
+                max_live = max_live.max(reads[right].end - reads[left - 1].start);
+                assert_eq!(actual, Some(Admission::Admitted), "at {start}");
+            } else {
+                assert!(
+                    matches!(actual, Some(Admission::Muted | Admission::StateChange)),
+                    "at {start}"
+                );
+                rejected += 1;
+            }
+        }
+        assert_eq!(max_live, 10_732_716);
+        assert!(rejected > 2000);
     }
 
     #[test]

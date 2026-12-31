@@ -353,6 +353,8 @@ struct Automation {
     button: IUIAutomationCondition,
     icon: IUIAutomationCondition,
     names: IUIAutomationCacheRequest,
+    windows: Vec<HWND>,
+    children: Vec<HWND>,
 }
 
 impl Automation {
@@ -372,17 +374,19 @@ impl Automation {
                 button,
                 icon,
                 names,
+                windows: Vec::new(),
+                children: Vec::new(),
             })
         }
     }
 
-    fn read(&self, pids: &HashSet<u32>, call: &mut Call) -> (Signal, Signal) {
-        let mut windows = Vec::new();
+    fn read(&mut self, pids: &HashSet<u32>, call: &mut Call) -> (Signal, Signal) {
+        self.windows.clear();
         // SAFETY: `collect_window` only appends to this vector for the synchronous enumeration.
         if unsafe {
             EnumWindows(
                 Some(collect_window),
-                LPARAM(&mut windows as *mut Vec<HWND> as isize),
+                LPARAM(&mut self.windows as *mut Vec<HWND> as isize),
             )
         }
         .is_err()
@@ -391,7 +395,7 @@ impl Automation {
         }
         let (mut a, mut b) = (Signal::default(), Signal::default());
         let (mut main_bridge, mut main_icons) = (false, false);
-        for window in windows {
+        for &window in &self.windows {
             let mut class = [0; 256];
             let class = class_name(window, &mut class);
             let teams_class = class_is(class, "TeamsWebView");
@@ -414,16 +418,16 @@ impl Automation {
                     .windows(overflow.len())
                     .any(|part| class_is(part, overflow))
             {
-                let mut children = Vec::new();
+                self.children.clear();
                 // SAFETY: Same synchronous vector contract as EnumWindows.
                 let _ = unsafe {
                     EnumChildWindows(
                         Some(window),
                         Some(collect_window),
-                        LPARAM(&mut children as *mut Vec<HWND> as isize),
+                        LPARAM(&mut self.children as *mut Vec<HWND> as isize),
                     )
                 };
-                for child in children {
+                for &child in &self.children {
                     let mut class = [0; 256];
                     if !class_is(
                         class_name(child, &mut class),
