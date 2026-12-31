@@ -1,4 +1,5 @@
 use super::*;
+use windows::Win32::Graphics::Gdi::{GetDC, GetTextMetricsW, ReleaseDC, SelectObject, TEXTMETRICW};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
 impl Ui {
@@ -59,6 +60,13 @@ impl Ui {
                         }
                         old_font = Some(std::mem::replace(&mut self.font, font));
                         self.font_height = metrics.lfMessageFont.lfHeight.abs();
+                        let dc = GetDC(Some(self.window));
+                        let old = SelectObject(dc, font.into());
+                        let mut text = TEXTMETRICW::default();
+                        let _ = GetTextMetricsW(dc, &mut text);
+                        SelectObject(dc, old);
+                        ReleaseDC(Some(self.window), dc);
+                        self.run_line_height = text.tmHeight + text.tmExternalLeading;
                     }
                 }
             }
@@ -109,27 +117,32 @@ impl Ui {
                 send(combo, CB_SETITEMHEIGHT, 0, (line + dip(8)) as isize);
             }
             if live && running {
-                let height = (3 * line + dip(8)).max(dip(50));
+                let text_line = line.max(self.run_line_height);
+                let label_top = y + dip(3);
+                let label_height = text_line + dip(3);
+                let hint_top = label_top + label_height + dip(2);
+                let hint_height = 2 * text_line;
+                let height = (hint_top - y + hint_height + dip(4)).max(dip(50));
                 status_card = Some(RECT {
                     left: margin,
                     right: rect.right - margin,
                     top: y,
                     bottom: y + height,
                 });
-                place(self.run_dot, dip(8), y + dip(2), dip(14), line + dip(3));
+                place(self.run_dot, dip(8), label_top, dip(14), label_height);
                 place(
                     self.run_label,
                     dip(22),
-                    y + dip(2),
+                    label_top,
                     width - dip(30),
-                    line + dip(3),
+                    label_height,
                 );
                 place(
                     self.run_hint,
                     dip(8),
-                    y + line + dip(3),
+                    hint_top,
                     width - dip(16),
-                    2 * line,
+                    hint_height,
                 );
                 y += height;
             } else if live {

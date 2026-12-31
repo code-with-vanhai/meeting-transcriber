@@ -110,6 +110,7 @@ impl Ui {
             end,
             font: HFONT::default(),
             font_height: 0,
+            run_line_height: 0,
             text_scale: 100,
             input: None,
             source_path: None,

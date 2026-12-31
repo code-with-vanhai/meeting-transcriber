@@ -1,4 +1,5 @@
 mod actions;
+mod buffer;
 mod chat_view;
 mod chrome;
 mod controls;
@@ -144,6 +145,7 @@ pub(super) struct Ui {
     end: HWND,
     font: HFONT,
     font_height: i32,
+    run_line_height: i32,
     text_scale: i32,
     input: Option<PathBuf>,
     source_path: Option<PathBuf>,

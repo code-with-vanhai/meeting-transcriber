@@ -1,5 +1,7 @@
 //! Detached read-only subtitle window: two latest finals plus the partial line.
 
+mod paint;
+
 use std::{cell::Cell, io};
 
 use windows::{
@@ -7,17 +9,16 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            BeginPaint, CreateFontIndirectW, DeleteObject, EndPaint, FillRect, GetTextMetricsW,
-            IntersectClipRect, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode,
-            SetTextColor, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-            DT_WORDBREAK, HDC, HFONT, MONITOR_DEFAULTTONULL, PAINTSTRUCT, TEXTMETRICW, TRANSPARENT,
+            CreateFontIndirectW, DeleteObject, InvalidateRect, MonitorFromPoint, SetBkMode,
+            SetTextColor, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
+            MONITOR_DEFAULTTONULL, TRANSPARENT,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
 };
 
-use super::{settings, theme::Kind};
+use super::{buffer::Buffer, settings, theme::Kind};
 
 const DEFAULT_SIZE: u32 = 20;
 const MIN_SIZE: i32 = 12;
@@ -33,6 +34,7 @@ struct Sub {
     topmost: bool,
     lines: [String; 2],
     partial: String,
+    buffer: Buffer,
 }
 
 thread_local! {
@@ -90,6 +92,7 @@ pub(super) fn open(owner: HWND, lines: [&str; 2], partial: &str) -> io::Result<H
             topmost: settings::read(settings::SUB_TOPMOST).is_none_or(|v| v != 0),
             lines: [lines[0].into(), lines[1].into()],
             partial: partial.into(),
+            buffer: Buffer::default(),
         });
         let topmost = state.topmost;
         let mut state = Some(state);
@@ -190,12 +193,22 @@ pub(super) fn text(window: HWND, lines: [&str; 2], partial: &str) {
     // SAFETY: window is live; strings are copied out before the next message.
     unsafe {
         let sub = &mut *sub(window);
-        sub.lines[0] = lines[0].into();
-        sub.lines[1] = lines[1].into();
-        if sub.partial != partial {
-            sub.partial = partial.into();
+        let mut changed = false;
+        for (current, next) in sub
+            .lines
+            .iter_mut()
+            .chain([&mut sub.partial])
+            .zip(lines.into_iter().chain([partial]))
+        {
+            if current.as_str() != next {
+                current.clear();
+                current.push_str(next);
+                changed = true;
+            }
         }
-        let _ = InvalidateRect(Some(window), None, false);
+        if changed {
+            let _ = InvalidateRect(Some(window), None, false);
+        }
     }
 }
 
@@ -318,84 +331,6 @@ unsafe fn pin_position(window: HWND) {
     }
 }
 
-unsafe fn paint(window: HWND) {
-    // SAFETY: window is live; hdc stays valid until EndPaint in this function.
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(window, &mut ps);
-        let Some(sub) = sub(window).as_ref() else {
-            let _ = EndPaint(window, &ps);
-            return;
-        };
-        let dpi = GetDpiForWindow(window).max(1);
-        let inset = 8 * dpi as i32 / 96;
-        // SAFETY: hdc is valid until EndPaint; all buffers live until then.
-        FillRect(hdc, &ps.rcPaint, super::theme::brush(Kind::Face));
-        SetBkMode(hdc, TRANSPARENT);
-        let old = SelectObject(hdc, sub.font.into());
-        let mut rect = RECT::default();
-        let _ = GetClientRect(window, &mut rect);
-        rect.left += 2 * inset;
-        rect.right -= 6 * inset;
-        rect.top += inset;
-        rect.bottom -= inset;
-        IntersectClipRect(hdc, rect.left, rect.top, rect.right, rect.bottom);
-        let wrap = DT_WORDBREAK | DT_NOPREFIX;
-        let lines = [
-            (sub.lines[0].as_str(), Kind::Dim, sub.font),
-            (sub.lines[1].as_str(), Kind::Neutral, sub.bold),
-            (sub.partial.as_str(), Kind::Partial, sub.italic),
-        ];
-        let mut bottom = rect.bottom;
-        for (text, kind, font) in lines.into_iter().rev() {
-            if text.is_empty() {
-                continue;
-            }
-            if bottom <= rect.top {
-                break;
-            }
-            SelectObject(hdc, font.into());
-            SetTextColor(
-                hdc,
-                windows::Win32::Foundation::COLORREF(super::theme::text_color(kind)),
-            );
-            let data: Vec<_> = text.encode_utf16().collect();
-            let mut measured = RECT {
-                top: 0,
-                bottom: 0,
-                ..rect
-            };
-            super::chat_view::draw_text(hdc, &data, &mut measured, wrap | DT_CALCRECT);
-            let top = bottom - measured.bottom;
-            if top < rect.top {
-                // Keep wrapping identical, but clip at a full line boundary.
-                let mut metrics = TEXTMETRICW::default();
-                if !GetTextMetricsW(hdc, &mut metrics).as_bool() || metrics.tmHeight <= 0 {
-                    break;
-                }
-                let visible = (bottom - rect.top) / metrics.tmHeight * metrics.tmHeight;
-                if visible == 0 {
-                    break;
-                }
-                IntersectClipRect(hdc, rect.left, bottom - visible, rect.right, bottom);
-            }
-            super::chat_view::draw_text(
-                hdc,
-                &data,
-                &mut RECT {
-                    top,
-                    bottom,
-                    ..rect
-                },
-                wrap,
-            );
-            bottom = top - inset / 2;
-        }
-        SelectObject(hdc, old);
-        let _ = EndPaint(window, &ps);
-    }
-}
-
 unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: each arm validates its own pointers; the boxed state exists from
     // WM_NCCREATE until WM_NCDESTROY and every other message lies in between.
@@ -416,14 +351,13 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 rebuild_font(window);
                 LRESULT(1)
             }
-            WM_ERASEBKGND => {
-                let mut rect = RECT::default();
-                let _ = GetClientRect(window, &mut rect);
-                FillRect(HDC(wp.0 as _), &rect, super::theme::brush(Kind::Face));
-                LRESULT(1)
-            }
+            WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
-                paint(window);
+                paint::paint(window);
+                LRESULT(0)
+            }
+            WM_PRINTCLIENT => {
+                paint::render(window, HDC(wp.0 as _), None);
                 LRESULT(0)
             }
             #[cfg(feature = "chat-fixture")]
