@@ -65,11 +65,22 @@ pub(in crate::platform) struct ProbeMetrics {
     incomplete_capture: AtomicU64,
     uia_error: AtomicU64,
     over_limit: AtomicU64,
+    trace: Mutex<VecDeque<(Reading, &'static str)>>,
+    trace_dropped: AtomicU64,
     audio_samples: [AtomicU64; Admission::NAMES.len()],
 }
 
 impl ProbeMetrics {
-    fn read(&self, state: State, ticks: u64) {
+    fn read(&self, reading: Reading, reason: &'static str) {
+        let ticks = reading.end.saturating_sub(reading.start);
+        let state = reading.state;
+        if let Ok(mut trace) = self.trace.lock() {
+            if trace.len() < 4096 {
+                trace.push_back((reading, reason));
+            } else {
+                self.trace_dropped.fetch_add(1, Relaxed);
+            }
+        }
         self.total_ticks.fetch_add(ticks, Relaxed);
         self.max_ticks.fetch_max(ticks, Relaxed);
         self.polls[state as usize].fetch_add(1, Relaxed);
@@ -79,7 +90,25 @@ impl ProbeMetrics {
         self.audio_samples[admission as usize].fetch_add(samples as u64, Relaxed);
     }
 
+    pub(in crate::platform) fn trace(&self, output: &mut impl Write) -> io::Result<()> {
+        for _ in 0..4096 {
+            let next = self.trace.lock().ok().and_then(|mut q| q.pop_front());
+            let Some((read, reason)) = next else { break };
+            writeln!(
+                output,
+                "mic_read start_qpc_100ns={} end_qpc_100ns={} state={:?} reason={reason}",
+                read.start, read.end, read.state
+            )?;
+        }
+        Ok(())
+    }
+
     pub(in crate::platform) fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        write!(
+            output,
+            " mic_trace_dropped={}",
+            self.trace_dropped.load(Relaxed)
+        )?;
         let counts = self.polls.each_ref().map(|count| count.load(Relaxed));
         let count: u64 = counts.iter().sum();
         let avg_us = self
@@ -197,6 +226,7 @@ fn poll(shared: &Shared) {
         let tick = Instant::now();
         let Ok(start) = now() else { return };
         let mut observed = None;
+        let mut reason = "no_conclusive_mute_state";
         let mut state = match sessions::teams_pids() {
             Ok(pids) if pids.is_empty() => {
                 call.sample(false, Signal::default(), Signal::default(), Some(false))
@@ -237,9 +267,19 @@ fn poll(shared: &Shared) {
                         metrics.uia_error.fetch_add(1, Relaxed);
                     }
                 }
+                reason = if observed.is_none() {
+                    "capture_scan_incomplete"
+                } else if a.failed || b.failed {
+                    "uia_read_error"
+                } else if c == Some(false) {
+                    "no_active_teams_endpoint"
+                } else {
+                    reason
+                };
                 call.sample(true, a, b, c)
             }
             Err(_) => {
+                reason = "process_snapshot_error";
                 if let Some(metrics) = &shared.metrics {
                     metrics.incomplete_capture.fetch_add(1, Relaxed);
                 }
@@ -273,6 +313,7 @@ fn poll(shared: &Shared) {
             // mute is contrary evidence even when the provider returned late.
             if state != State::Muted {
                 state = State::Unknown;
+                reason = "poll_over_limit";
             }
             observed = None;
         }
@@ -281,7 +322,10 @@ fn poll(shared: &Shared) {
             if duration > LIMIT {
                 metrics.over_limit.fetch_add(1, Relaxed);
             }
-            metrics.read(state, duration);
+            metrics.read(
+                Reading { start, end, state },
+                if state == State::Unknown { reason } else { "-" },
+            );
         }
         if let Ok(mut snapshot) = shared.snapshot.lock() {
             if snapshot.generation != endpoints.generation() {
@@ -414,7 +458,9 @@ impl Automation {
         unsafe {
             let root = self.api.ElementFromHandle(hwnd)?;
             // Capture names within the search; the elements are discarded after this poll.
-            let elements = root.FindAllBuildCache(TreeScope_Descendants, condition, &self.names)?;
+            let elements = root
+                .FindAllBuildCache(TreeScope_Descendants, condition, &self.names)
+                .or_else(|_| root.FindAll(TreeScope_Descendants, condition))?;
             let count = elements.Length()?;
             if count > 0 && matches!(source, Source::Button) {
                 call.observe();
@@ -422,7 +468,7 @@ impl Automation {
             for index in 0..count {
                 match elements
                     .GetElement(index)
-                    .and_then(|element| element.CachedName())
+                    .and_then(|element| element.CachedName().or_else(|_| element.CurrentName()))
                 {
                     Ok(name) => {
                         if let Some(label) = parse(source, &name.to_string()) {

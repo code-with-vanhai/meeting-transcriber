@@ -549,6 +549,9 @@ impl Metrics {
         mic: Option<(&Channel<'_>, &Feed<'_>)>,
     ) -> io::Result<()> {
         self.last = Instant::now();
+        if let Some(mic) = &self.mic {
+            mic.trace(&mut self.file)?;
+        }
         write!(self.file, "elapsed_ms={elapsed} queued_ms={} capture_age_max_ms={} inference_ms={} packets={} discontinuities={}",
             speaker.queued_ms(), std::mem::take(&mut self.lag_max_ms), audio.inference.as_millis(), audio.packets, audio.gaps)?;
         if let Some((channel, feed)) = mic {
@@ -581,6 +584,7 @@ impl Metrics {
 
     fn mic_tail(&mut self) -> io::Result<()> {
         if let Some(mic) = &self.mic {
+            mic.trace(&mut self.file)?;
             write!(self.file, "mic_final")?;
             mic.write(&mut self.file)?;
             writeln!(self.file)?;

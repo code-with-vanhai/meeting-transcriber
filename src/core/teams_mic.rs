@@ -130,7 +130,7 @@ impl Call {
 
 // The maximum time we will hold audio waiting for the second reading, and the
 // maximum span of a usable bracket, both on the WASAPI 100 ns clock.
-pub(crate) const LIMIT: u64 = 15_000_000;
+pub(crate) const LIMIT: u64 = 7_500_000;
 
 #[derive(Default)]
 pub(crate) struct Endpoints {
@@ -693,10 +693,10 @@ mod tests {
             end: end * 10_000,
             state,
         };
-        let slow = reading(200, 700, State::Live);
-        let missing = reading(710, 790, State::Unknown);
+        let slow = reading(100, 600, State::Live);
+        let missing = reading(610, 650, State::Unknown);
         let first = reading(0, 40, State::Live);
-        let last = reading(810, 860, State::Live);
+        let last = reading(670, 720, State::Live);
         let live = [first, slow, missing, last];
         let muted = [
             first,
@@ -707,13 +707,13 @@ mod tests {
             },
             last,
         ];
-        for start in (40..=800).step_by(10) {
+        for start in (40..=660).step_by(10) {
             let range = (start * 10_000, (start + 10) * 10_000);
             assert_eq!(
                 bracket(live.into_iter(), range.0, range.1, last.end),
                 Some(Admission::Admitted)
             );
-            let expected = if start + 10 <= 200 {
+            let expected = if start + 10 <= 100 {
                 Admission::Admitted
             } else {
                 Admission::Muted
