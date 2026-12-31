@@ -23,7 +23,7 @@ Get-ChildItem -LiteralPath $dir -Filter *.m4a | Where-Object FullName -NotIn $be
 
 1. With a fresh preference, confirm **Lưu bản ghi âm** is unchecked. Start and
    stop Live; no new audio file or folder if absent. Repeat the same fixtures on
-   baseline `0edd6300` and this build with the box off: three Live runs each;
+   an earlier baseline build and this build with the box off: three Live runs each;
    compare missed phrases and timestamps, not one differing line. For a disk
    audit, filter Process Monitor by the app PID and check that no audio or
    temporary recording is created.

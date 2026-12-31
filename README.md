@@ -1,182 +1,185 @@
 # Meeting Transcriber
 
-**Chép lời cuộc họp ngay trên máy Windows của bạn: tiếng Việt hoặc tiếng Anh, không cần mạng, không gửi âm thanh đi đâu.**
+**Live meeting transcription on your own Windows PC, in Vietnamese or English. Works offline; audio never leaves your machine.**
 
-*Offline live transcription, subtitles and optional recording for meetings on Windows. The interface and this guide are in Vietnamese.*
+**English** · [Tiếng Việt](README.vi.md)
+
+> [!NOTE]
+> **Experimental.** The app interface is in Vietnamese only. There is no prebuilt download yet, so you need to [build it yourself](#for-developers). The app is not code-signed, so Windows SmartScreen may warn you the first time you open it.
 
 <table>
   <tr>
-    <td align="center" width="50%"><img src="docs/images/live.png" alt="Cửa sổ đang chép lời: lời của tôi ở bên phải, âm thanh máy ở bên trái" width="340"></td>
-    <td align="center" width="50%"><img src="docs/images/saved.png" alt="Phiên đã dừng, app báo tên tệp ghi âm vừa lưu" width="340"></td>
+    <td align="center" width="50%"><img src="docs/images/live.png" alt="Live transcription: your speech on the right, computer audio on the left" width="340"></td>
+    <td align="center" width="50%"><img src="docs/images/saved.png" alt="A stopped session showing the name of the saved recording" width="340"></td>
   </tr>
   <tr>
-    <td align="center"><b>Đang chép:</b> lời bạn bên phải, tiếng máy bên trái</td>
-    <td align="center"><b>Đã dừng:</b> sao chép, xuất TXT/SRT, tệp ghi âm đã lưu</td>
+    <td align="center"><b>Live:</b> you on the right, computer audio on the left</td>
+    <td align="center"><b>Stopped:</b> copy, export TXT/SRT, recording saved</td>
   </tr>
 </table>
 
 <p align="center">
-  <img src="docs/images/subtitles.png" alt="Cửa sổ phụ đề tách rời" width="620"><br>
-  <b>Phụ đề tách rời:</b> đặt cạnh cửa sổ họp, có thể ghim luôn trên cùng
+  <img src="docs/images/subtitles.png" alt="Detached subtitle window" width="620"><br>
+  <b>Detached subtitles:</b> keep them next to the meeting, optionally always on top
 </p>
 
-## Làm được gì
+## Features
 
-| | Tính năng | Chi tiết |
+| | Feature | Details |
 | --- | --- | --- |
-| 💬 | **Chép lời trực tiếp** | Chép mọi âm thanh phát ra loa hoặc tai nghe bạn chọn, hiện dạng khung chat có mốc thời gian |
-| 🎙️ | **Ghi âm tùy chọn** | Một ô đánh dấu; tiếng máy và mic của bạn nằm chung một tệp `.m4a` |
-| 🔇 | **Theo nút mic của Teams** | Bạn tắt mic trong Teams thì app cũng không ghi, không chép giọng bạn |
-| 🪟 | **Phụ đề tách rời** | Cửa sổ nhỏ hiện câu đang nói, phóng to thu nhỏ được chữ |
-| 📄 | **Chép từ tệp có sẵn** | Mở hoặc kéo thả tệp WAV, MP4 |
-| ⬇️ | **Xuất kết quả** | Sao chép, `TXT` hoặc phụ đề `SRT` |
+| 💬 | **Live transcription** | Transcribes everything played on the speaker or headphones you choose, as a timestamped chat |
+| 🎙️ | **Optional recording** | One checkbox; computer audio and your mic go into a single `.m4a` file |
+| 🔇 | **Follows the Teams mute button** | Mute yourself in Teams and the app stops recording and transcribing your voice |
+| 🪟 | **Detached subtitles** | A small window with the current sentence and adjustable text size |
+| 📄 | **File transcription** | Open or drag in a WAV or MP4 file |
+| ⬇️ | **Export** | Copy, `TXT` or `SRT` subtitles |
 
-## Bắt đầu nhanh
+## Quick start
 
-Đã chạy thử trên Windows 11.
+Tested on Windows 11.
 
-**1. Chuẩn bị thư mục.** Đặt ba tệp nhận dạng giọng nói vào thư mục `models` cạnh app (xem [cách tải](#tải-bộ-nhận-dạng-giọng-nói)):
+**1. Set up the folder.** [Build the app](#for-developers), rename it if you like, and put the [speech models](#download-the-speech-models) in a `models` folder beside it:
 
 ```text
 MeetingTranscriber/
 ├── MeetingTranscriber-Desktop.exe
 └── models/
-    ├── vi.tzf            tiếng Việt
-    ├── en-ru-uk.tzf      tiếng Anh
-    └── silero_vad.onnx   luôn cần
+    ├── vi.tzf            Vietnamese
+    ├── en-ru-uk.tzf      English
+    └── silero_vad.onnx   always required
 ```
 
-**2. Vào cuộc họp trước**, rồi mở `MeetingTranscriber-Desktop.exe`.
+**2. Join your meeting first**, then open the app.
 
-**3. Ở tab Trực tiếp**, chọn loa hoặc tai nghe đang nghe họp và chọn ngôn ngữ.
+**3. On the Trực tiếp (Live) tab**, choose the speaker or headphones you are listening on, and the language.
 
-**4. Cần ghi âm?** Đánh dấu **Lưu bản ghi âm**. App sẽ nhớ lựa chọn này.
+**4. Want a recording?** Tick **Lưu bản ghi âm** (Save recording). The app remembers this choice.
 
-**5. Bấm Bắt đầu.** Xong thì bấm **Dừng**, rồi sao chép hoặc xuất bản chép.
+**5. Press Bắt đầu (Start).** When you are done, press **Dừng** (Stop), then copy or export the transcript.
 
 > [!TIP]
-> Nên đeo tai nghe. App chưa có khử vọng, nên khi dùng loa ngoài, mic có thể thu lại tiếng người khác và lời bị chép hai lần.
+> Use headphones. There is no echo cancellation yet, so with loudspeakers your mic may pick up other people and their words may appear twice.
 
 > [!IMPORTANT]
-> Hãy báo cho mọi người trong cuộc họp trước khi ghi âm hoặc chép lời.
+> Tell everyone in the meeting before you record or transcribe it.
 
-## Mic hoạt động thế nào
+## When is my mic used?
 
-App chỉ mở mic khi ô **Lưu bản ghi âm** được đánh dấu.
+The app opens your mic only when **Lưu bản ghi âm** (Save recording) is ticked.
 
-| Tình huống | Giọng bạn | Tiếng máy |
+| Situation | Your voice | Computer audio |
 | --- | --- | --- |
-| Không đánh dấu ghi âm | Không mở mic | Chỉ chép lời |
-| Đang họp Teams, mic **bật** | ✅ Ghi và chép | ✅ Ghi và chép |
-| Đang họp Teams, mic **tắt** | ❌ Không | ✅ Ghi và chép |
-| Không đọc được trạng thái mic của Teams | ❌ Không | ✅ Ghi và chép |
-| Đã rời cuộc họp Teams | ❌ Không, đến cuộc gọi sau | ✅ Ghi và chép |
-| Không có cuộc gọi Teams từ đầu | ✅ Mic liên lạc mặc định của Windows | ✅ Ghi và chép |
+| Recording not ticked | Mic never opened | Transcribed only |
+| In a Teams call, **unmuted** | ✅ Recorded and transcribed | ✅ Recorded and transcribed |
+| In a Teams call, **muted** | ❌ No | ✅ Recorded and transcribed |
+| Teams mic state cannot be read | ❌ No | ✅ Recorded and transcribed |
+| After leaving the Teams call | ❌ No, until the next call | ✅ Recorded and transcribed |
+| No Teams call since the start | ✅ Windows default communications mic | ✅ Recorded and transcribed |
 
-Trong cuộc gọi, app dùng đúng mic mà Teams đang dùng và hiện tên mic trên màn hình.
+During a call, the app uses the same mic as Teams and shows its name on screen.
 
 > [!WARNING]
-> - Chỉ nhận trạng thái mic từ **Teams cài trên máy, giao diện tiếng Anh**. App không nhận ra Teams mở trong trình duyệt, Zoom hay Google Meet, nên mic sẽ được ghi đến khi bạn bấm **Dừng**.
-> - Lần tắt mic ngắn hơn khoảng 1,1 giây có thể bị bỏ sót. Khi cần nói riêng, hãy tắt mic ít nhất 2 giây.
+> - Mute detection works only with the **Teams desktop app set to English**. The app does not recognise Teams in a browser, Zoom or Google Meet, so your mic is recorded until you press **Dừng** (Stop).
+> - A mute shorter than about 1.1 seconds can be missed. To say something privately, stay muted for at least 2 seconds.
 
-## Riêng tư và nơi lưu tệp
+## Privacy and files
 
 ```mermaid
 flowchart LR
-    S["🔊 Tiếng máy"] --> R["Nhận dạng<br>ngay trên máy"]
-    M["🎙️ Mic của bạn"] --> G{"Mic Teams<br>đang bật?"}
-    G -- "Tắt / không rõ" --> X["🚫 Bỏ đi"]
-    G -- "Bật" --> V["Giọng bạn"]
+    S["🔊 Computer audio"] --> R["Recognition<br>on your PC"]
+    M["🎙️ Your mic"] --> G{"Unmuted<br>in Teams?"}
+    G -- "Muted / unknown" --> X["🚫 Discarded"]
+    G -- "Unmuted" --> V["Your voice"]
     V --> R
-    R --> T["💬 Bản chép<br>TXT, SRT"]
-    S --> A["🎧 Một tệp .m4a"]
+    R --> T["💬 Transcript<br>TXT, SRT"]
+    S --> A["🎧 One .m4a file"]
     V --> A
 ```
 
-*Sơ đồ vẽ trường hợp đang họp Teams và có đánh dấu ghi âm. Không đánh dấu thì chỉ có tiếng máy đi vào phần nhận dạng.*
+*Shown for a Teams call with recording ticked. Without it, only computer audio goes to recognition.*
 
-- **Không gửi đi đâu:** app không tải mô hình, không gửi âm thanh hay bản chép.
-- **Âm thanh chỉ được lưu khi bạn đánh dấu ghi âm**, tại `Documents\Meeting Transcriber\live-YYYYMMDD-HHMM.m4a`. App không ghi đè tệp cũ.
-- **Dung lượng:** khoảng 43 MB mỗi giờ (AAC 96 kb/s, 48 kHz, mono).
-- **Khi app bị tắt đột ngột:** phần đã ghi vẫn còn, có thể mất vài giây cuối. Trình phát có thể không hiện tổng thời lượng.
-- **Bản chép không tự lưu.** Hãy xuất TXT hoặc SRT trước khi đóng. Bỏ bản chép không xóa tệp ghi âm.
+- **Nothing is uploaded:** the app does not download models or send audio or transcripts anywhere.
+- **Audio is saved only when you tick recording**, to `Documents\Meeting Transcriber\live-YYYYMMDD-HHMM.m4a`. Existing files are never overwritten.
+- **Size:** about 43 MB per hour (AAC 96 kb/s, 48 kHz, mono).
+- **If the app is closed abruptly:** what was recorded is kept, though the last few seconds may be lost. Players may not show the total length.
+- **Transcripts are not saved automatically.** Export TXT or SRT before closing. Discarding a transcript does not delete the recording.
 
-## Phím tắt
+## Keyboard shortcuts
 
-| Phím | Tác dụng |
+| Keys | Action |
 | --- | --- |
-| `Ctrl+Enter` | Bắt đầu hoặc dừng |
-| `Esc` | Dừng |
-| `Ctrl+1` / `Ctrl+2` | Tab Tệp / tab Trực tiếp |
-| `Ctrl+O` | Mở tệp WAV hoặc MP4 |
-| `Ctrl+S` / `Ctrl+Shift+S` | Xuất TXT / xuất SRT |
-| `Ctrl+C` | Sao chép phần đang chọn, hoặc tất cả nếu chưa chọn |
-| `Ctrl+Shift+C` | Sao chép toàn bộ |
-| `End` | Về dòng mới nhất (khi đang ở khung chat) |
-| `Ctrl` và `+` / `-` / `0` | Chữ phụ đề tách rời: lớn hơn / nhỏ hơn / mặc định |
+| `Ctrl+Enter` | Start or stop |
+| `Esc` | Stop |
+| `Ctrl+1` / `Ctrl+2` | File tab / Live tab |
+| `Ctrl+O` | Open a WAV or MP4 file |
+| `Ctrl+S` / `Ctrl+Shift+S` | Export TXT / export SRT |
+| `Ctrl+C` | Copy the selection, or everything if nothing is selected |
+| `Ctrl+Shift+C` | Copy everything |
+| `End` | Jump to the latest line (in the chat) |
+| `Ctrl` and `+` / `-` / `0` | Detached subtitle text: larger / smaller / default |
 
-## Giới hạn
+## Limitations
 
-- Có thể chép sai hoặc sót từ, nhất là đầu câu. Hãy đối chiếu những nội dung quan trọng.
-- Không nhận ra ai đang nói. App chỉ tách **Tôi** (mic) và **Âm thanh máy**.
-- Chép mọi âm thanh trên thiết bị đã chọn, gồm cả thông báo và video.
-- Mỗi phiên dài tối đa 8 giờ hoặc khoảng 2 MiB văn bản. Phiên dừng nếu thiết bị phát bị mất hoặc máy xử lý không kịp.
-- Mất mic không làm dừng phiên; app báo và tiếp tục với tiếng máy.
-- Đã thử bằng giọng thật trong cuộc họp Teams một người. Chưa thử họp đông người, phiên 30 phút, tai nghe Bluetooth hoặc đổi mic giữa chừng.
+- It can mishear or miss words, especially at the start of a sentence. Check anything important.
+- It does not identify speakers. It only separates **Tôi** (Me, your mic) from **Âm thanh máy** (Computer audio).
+- It transcribes everything on the chosen device, including notifications and videos.
+- A session lasts up to 8 hours or about 2 MiB of text. It stops if the output device disappears or the PC cannot keep up.
+- Losing the mic does not stop a session; the app tells you and continues with computer audio.
+- Tested with real speech in a one-person Teams meeting. Not yet tested with large meetings, 30-minute sessions, Bluetooth headsets or switching mics mid-call.
 
 <details>
-<summary><b>Gặp sự cố?</b></summary>
+<summary><b>Troubleshooting</b></summary>
 
-| Hiện tượng | Cách xử lý |
+| What you see | What to do |
 | --- | --- |
-| Không có chữ nào hiện ra | Kiểm tra đã chọn đúng loa hoặc tai nghe đang phát tiếng; bấm nút làm mới cạnh danh sách |
-| "Không đọc được trạng thái micro Teams" | Đổi giao diện Teams sang tiếng Anh và dùng bản cài trên máy |
-| "Không tìm thấy micro" | Cắm mic và kiểm tra quyền dùng mic trong cài đặt Windows |
-| Lời bị chép hai lần | Đeo tai nghe để mic không thu tiếng loa |
-| "Thu âm gián đoạn" | Máy có thể đang quá tải; đóng bớt ứng dụng nặng. Bản chép có thể thiếu một đoạn |
+| No text appears | Check that you chose the speaker or headphones that are playing sound; press the refresh button beside the list |
+| "Không đọc được trạng thái micro Teams" (cannot read the Teams mic state) | Set Teams to English and use the desktop app |
+| "Không tìm thấy micro" (no microphone found) | Plug in a mic and check microphone permission in Windows settings |
+| Words appear twice | Use headphones so the mic does not pick up the speakers |
+| "Thu âm gián đoạn" (audio capture interrupted) | The PC may be overloaded; close heavy apps. The transcript may be missing a part |
 
 </details>
 
-## Tải bộ nhận dạng giọng nói
+## Download the speech models
 
-Chỉ cần làm một lần:
+You only need to do this once:
 
-1. Tải các tệp `.gz` cùng tên từ [bản TinyASR đã cố định](https://huggingface.co/TelegramMessenger/TinyASR/tree/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models).
-2. Giải nén vào thư mục `models`, giữ nguyên tên và bỏ đuôi `.gz`.
-3. Kiểm tra tệp **đã giải nén** trong PowerShell: `Get-FileHash -Algorithm SHA256 .\models\*`
+1. Download the matching `.gz` files from the [pinned TinyASR revision](https://huggingface.co/TelegramMessenger/TinyASR/tree/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models).
+2. Extract them into the `models` folder, keeping the names without `.gz`.
+3. Check the **extracted** files in PowerShell: `Get-FileHash -Algorithm SHA256 .\models\*`
 
-| Tệp | Dùng cho | SHA-256 |
+| File | Used for | SHA-256 |
 | --- | --- | --- |
-| `vi.tzf` | Tiếng Việt | `6c4f2ad58ad6444bae8c636c98d0ed6ef8305f266bac5769d948dcb366ade31f` |
-| `en-ru-uk.tzf` | Tiếng Anh | `78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69` |
-| `silero_vad.onnx` | Cả hai | `f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31` |
+| `vi.tzf` | Vietnamese | `6c4f2ad58ad6444bae8c636c98d0ed6ef8305f266bac5769d948dcb366ade31f` |
+| `en-ru-uk.tzf` | English | `78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69` |
+| `silero_vad.onnx` | Both | `f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31` |
 
-Chỉ dùng một ngôn ngữ thì có thể bỏ tệp `.tzf` của ngôn ngữ kia. Xem [giấy phép và ghi công của TinyASR](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84#license).
+If you use one language, you can skip the other `.tzf` file. See [TinyASR's license and attribution](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84#license).
 
-## Dành cho người phát triển
+## For developers
 
-Viết bằng Rust, dùng thẳng Win32, WASAPI và Media Foundation; nhận dạng bằng [TinyASR](https://github.com/dkaraush/tinyasr).
+Written in Rust directly on Win32, WASAPI and Media Foundation; speech recognition by [TinyASR](https://github.com/dkaraush/tinyasr).
 
-**Build app Windows** (Rust stable):
+**Build the Windows app** (stable Rust):
 
 ```sh
 cargo build --locked --release --features desktop
 ```
 
-Tệp tạo ra là `target\release\meeting-transcriber.exe`. Để build chéo từ Linux, cài MinGW và thêm `--target x86_64-pc-windows-gnu`; đặt biến `WINDRES` nếu trình biên dịch tài nguyên có tên khác.
+The result is `target\release\meeting-transcriber.exe`. To cross-compile from Linux, install MinGW and add `--target x86_64-pc-windows-gnu`; set `WINDRES` if your resource compiler has a different name.
 
-**Bản dòng lệnh** (mặc định, chạy cả trên Linux và macOS):
+**Command line** (the default build, also runs on Linux and macOS):
 
 ```sh
 cargo build --locked --release
-./target/release/meeting-transcriber input.wav thu-muc-moi --models /duong/dan/models --lang vi
+./target/release/meeting-transcriber input.wav new-folder --models /path/to/models --lang en
 ```
 
-- `--lang` nhận `vi` (mặc định) hoặc `en`.
-- Thư mục kết quả phải chưa tồn tại; bên trong sẽ có `transcript.txt` và `transcript.srt`.
-- Windows nhận WAV PCM và MP4/AAC; hệ khác chỉ nhận WAV PCM.
+- `--lang` takes `vi` (default) or `en`.
+- The output folder must not exist yet; it will contain `transcript.txt` and `transcript.srt`.
+- Windows accepts PCM WAV and MP4/AAC; other systems accept PCM WAV only.
 
-**Kiểm tra trước khi gửi thay đổi:**
+**Before submitting a change:**
 
 ```sh
 cargo fmt --check
@@ -185,14 +188,14 @@ cargo test
 cargo build --release
 ```
 
-| Nơi | Nội dung |
+| Where | What |
 | --- | --- |
-| `src/core/` | Logic thuần, không I/O: khung chat, mốc thời gian, quy tắc mic Teams, ghi MP4 |
-| `src/platform/` | Đọc tệp, thu âm, nhận dạng và giao diện Windows |
-| [`docs/windows-validation.md`](docs/windows-validation.md) | Quy trình thử trên Windows và cách bật nhật ký chẩn đoán |
-| [`docs/architecture-patterns.md`](docs/architecture-patterns.md) | Nguyên tắc kiến trúc |
-| [`AGENTS.md`](AGENTS.md) | Quy ước mã nguồn |
+| `src/core/` | Pure logic, no I/O: chat, timestamps, Teams mic rules, MP4 writing |
+| `src/platform/` | File reading, audio capture, recognition and the Windows interface |
+| [`docs/windows-validation.md`](docs/windows-validation.md) | Windows test procedure and how to enable diagnostics |
+| [`docs/architecture-patterns.md`](docs/architecture-patterns.md) | Architecture principles |
+| [`AGENTS.md`](AGENTS.md) | Source conventions |
 
-## Giấy phép
+## License
 
-Tùy chọn [MIT](LICENSE-MIT) hoặc [Apache-2.0](LICENSE-APACHE). Bộ nhận dạng giọng nói có giấy phép riêng.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The speech models have their own licenses.
