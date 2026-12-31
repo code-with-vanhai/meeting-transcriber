@@ -164,8 +164,10 @@ pub(super) struct Ui {
 }
 
 pub(super) fn run() -> io::Result<()> {
-    diagnostics::start();
-    start().map_err(io::Error::other)
+    let writer = diagnostics::start();
+    let result = start().map_err(io::Error::other);
+    diagnostics::shutdown(writer);
+    result
 }
 
 fn start() -> windows::core::Result<()> {

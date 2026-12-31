@@ -178,9 +178,13 @@ mod tests {
     #[test]
     fn bounded_queue_and_state_changes() {
         let mut changes = Changes::default();
-        assert!(changes.update("live"));
-        assert!(!changes.update("live"));
-        assert!(changes.update("muted"));
+        assert!(changes.update(("live", "-")));
+        assert!(!changes.update(("live", "-")));
+        assert!(changes.update(("unknown", "route_switch")));
+        assert!(!changes.update(("unknown", "route_switch")));
+        assert!(changes.update(("unknown", "probe_timeout")));
+        assert!(!changes.update(("unknown", "probe_timeout")));
+        assert!(changes.update(("muted", "-")));
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let dropped = AtomicU64::new(0);
         offer(&tx, 1, &dropped);

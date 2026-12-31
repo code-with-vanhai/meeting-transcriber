@@ -4,6 +4,8 @@ mod audio;
 #[cfg(all(windows, feature = "desktop"))]
 mod desktop;
 #[cfg(any(test, all(windows, feature = "desktop")))]
+mod diagnostic_shutdown;
+#[cfg(any(test, all(windows, feature = "desktop")))]
 mod export_file;
 #[cfg(all(windows, feature = "desktop"))]
 mod live_capture;

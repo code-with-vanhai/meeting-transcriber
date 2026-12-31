@@ -89,7 +89,7 @@ fn run(
                 super::diagnostics::error_code(&error)
             ),
         );
-        report(Update::Unavailable(error.to_string()));
+        report(Update::Unavailable(recording_error(&error).to_string()));
     }
 }
 
@@ -160,7 +160,7 @@ fn write_session(
     }
     report(Update::Ended {
         warning: error
-            .map(|e| format!("{}: {e}", path.display()))
+            .map(|e| format!("{}: {}", path.display(), recording_error(&e)))
             .or_else(|| (!has_audio).then(|| "Không có âm thanh để lưu.".into())),
         path: has_audio.then_some(path),
     });
@@ -177,6 +177,23 @@ impl Drop for Runtime {
 
 fn mf(error: windows::core::Error) -> io::Error {
     io::Error::other(error)
+}
+
+fn recording_error(error: &io::Error) -> impl std::fmt::Display + '_ {
+    struct Message<'a>(&'a io::Error);
+    impl std::fmt::Display for Message<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            if self
+                .0
+                .get_ref()
+                .is_some_and(|e| e.is::<windows::core::Error>())
+            {
+                f.write_str("Bộ mã hóa AAC của Windows: ")?;
+            }
+            write!(f, "{}", self.0)
+        }
+    }
+    Message(error)
 }
 
 struct Encoder {

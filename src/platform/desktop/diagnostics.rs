@@ -9,11 +9,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        mpsc::{self, SyncSender},
-        OnceLock,
+        mpsc::{self, Receiver, SyncSender},
+        Mutex,
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
@@ -26,10 +26,14 @@ use windows::Win32::{
 const REPARSE: u32 = 0x400;
 const OPEN_REPARSE: u32 = 0x0020_0000;
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
-static TX: OnceLock<SyncSender<Entry>> = OnceLock::new();
+static TX: Mutex<Option<SyncSender<Entry>>> = Mutex::new(None);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static NEXT: AtomicU64 = AtomicU64::new(1);
+
+fn sender() -> std::sync::MutexGuard<'static, Option<SyncSender<Entry>>> {
+    TX.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 struct Entry {
     at: SystemTime,
@@ -41,15 +45,16 @@ pub(super) fn session() -> u64 {
     NEXT.fetch_add(1, Relaxed)
 }
 pub(super) fn available() -> bool {
-    TX.get().is_some()
+    sender().is_some()
 }
 pub(super) fn take_failure() -> bool {
     FAILED.swap(false, Relaxed)
 }
 pub(super) fn event(session: u64, body: fmt::Arguments<'_>) {
-    if let Some(tx) = TX.get() {
+    let tx = sender().clone();
+    if let Some(tx) = tx {
         offer(
-            tx,
+            &tx,
             Entry {
                 at: SystemTime::now(),
                 session,
@@ -72,8 +77,9 @@ pub(super) fn error_code(error: &io::Error) -> i32 {
         .unwrap_or(0)
 }
 
-pub(super) fn start() {
+pub(super) fn start() -> Receiver<()> {
     let (tx, rx) = mpsc::sync_channel(256);
+    let (complete, done) = mpsc::channel();
     if thread::Builder::new()
         .name("daily-diagnostics".into())
         .spawn(move || {
@@ -105,13 +111,20 @@ pub(super) fn start() {
             if result.is_err() {
                 FAILED.store(true, Relaxed);
             }
+            let _ = complete.send(());
         })
         .is_ok()
     {
-        let _ = TX.set(tx);
+        *sender() = Some(tx);
     } else {
         FAILED.store(true, Relaxed);
     }
+    done
+}
+
+pub(super) fn shutdown(done: Receiver<()>) {
+    let sender = sender().take();
+    let _ = super::super::diagnostic_shutdown::drain(sender, done, Duration::from_millis(250));
 }
 
 #[link(name = "ntdll")]
