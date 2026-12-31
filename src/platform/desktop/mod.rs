@@ -1,6 +1,7 @@
 mod actions;
 mod controls;
 mod dialogs;
+mod end_button;
 mod layout;
 mod live;
 mod session;
@@ -227,7 +228,7 @@ fn start() -> windows::core::Result<()> {
             WS_EX_CONTROLPARENT,
             class,
             title,
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             480,
@@ -360,6 +361,10 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 if let Some((face, text)) = COLORS.with(|c| c.borrow().get(&control).copied()) {
                     return theme::ctl_color(HDC(wp.0 as _), face, text);
                 }
+            }
+            WM_DRAWITEM if wp.0 == END => {
+                end_button::draw(&*(lp.0 as *const DRAWITEMSTRUCT));
+                return LRESULT(1);
             }
             WM_NOTIFY => {
                 let header = &*(lp.0 as *const NMHDR);

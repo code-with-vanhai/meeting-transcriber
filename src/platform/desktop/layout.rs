@@ -57,6 +57,7 @@ impl Ui {
             let (margin, block, gap) = (dip(16), dip(12), dip(8));
             let row = dip(32).max(self.font_height + dip(12));
             let scale = self.text_scale;
+            let end_diameter = dip(36) * scale / 100;
             let live = self.tab == Tab::Live;
             let actions = self.banner.actions.iter().filter(|a| a.is_some()).count() as i32;
             let has_detail = self.banner.detail.is_some();
@@ -65,7 +66,13 @@ impl Ui {
             let rows = 1 + 3 + 1 + 1 + 1 + banner / row + if live { 3 } else { 0 } + 2;
             let mut track = RECT {
                 right: dip(380) * scale / 100,
-                bottom: 2 * margin + rows * row + dip(10) + 8 * block + 2 * gap + detail,
+                bottom: 2 * margin
+                    + rows * row
+                    + dip(10)
+                    + 8 * block
+                    + 3 * gap
+                    + detail
+                    + end_diameter,
                 ..Default::default()
             };
             let _ = AdjustWindowRectExForDpi(
@@ -170,19 +177,20 @@ impl Ui {
             y += row + gap;
             let partial_height = if live { 2 * row + gap } else { 0 };
             let bottom = rect.bottom - margin - partial_height;
-            place(self.edit, 0, y, width, bottom - y);
+            // Reserve a fixed strip outside EDIT's scrollable pixels. Neither
+            // ScrollWindow nor an asynchronous repaint can touch the button.
+            let end_y = bottom - end_diameter;
+            place(self.edit, 0, y, width, end_y - gap - y);
+            place(
+                self.end,
+                (width - end_diameter) / 2,
+                end_y,
+                end_diameter,
+                end_diameter,
+            );
             if live {
                 place(self.partial_box, 0, bottom + gap, width, 2 * row);
             }
-            let _ = SetWindowPos(
-                self.end,
-                Some(HWND_TOP),
-                margin + width - dip(120),
-                bottom - row - gap,
-                dip(120),
-                row,
-                SWP_NOACTIVATE,
-            );
         }
     }
 

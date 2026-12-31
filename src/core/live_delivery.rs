@@ -55,7 +55,7 @@ pub(crate) fn stop_microphone<T, F>(
     microphone: &mut Option<T>,
     requested: bool,
     feed: &mut F,
-    finish: impl FnOnce(T, &mut F) -> (io::Result<()>, bool),
+    finish: impl FnOnce(T, &mut F) -> (io::Result<()>, bool, bool),
     flush: impl FnOnce(&mut F) -> io::Result<()>,
 ) -> bool {
     if !requested {
@@ -64,9 +64,9 @@ pub(crate) fn stop_microphone<T, F>(
     let Some(channel) = microphone.take() else {
         return false;
     };
-    let (capture, skipped) = finish(channel, feed);
-    let decoded = flush(feed);
-    skipped || capture.is_err() || decoded.is_err()
+    let (capture, skipped, preserve) = finish(channel, feed);
+    let decoded = preserve && flush(feed).is_err();
+    skipped || capture.is_err() || decoded
 }
 
 #[cfg(any(test, all(windows, feature = "desktop")))]
@@ -160,7 +160,7 @@ mod tests {
                 packet >= 2,
                 &mut mic_committed,
                 |backlog, committed| {
-                    drain_tail(
+                    let (result, skipped) = drain_tail(
                         backlog,
                         Ok(()),
                         || {
@@ -171,7 +171,8 @@ mod tests {
                             committed.push(packet);
                             Ok(())
                         },
-                    )
+                    );
+                    (result, skipped, true)
                 },
                 |committed| {
                     committed.push(0);
@@ -183,6 +184,25 @@ mod tests {
         assert_eq!(speaker, [1, 2, 3]);
         assert_eq!(mic_committed, [1, 0]);
         assert!(mic.is_none());
+    }
+
+    #[test]
+    fn mic_off_does_not_finalize_cancelled_or_overloaded_audio() {
+        for error in [io::ErrorKind::Interrupted, io::ErrorKind::Other] {
+            let mut mic = Some(());
+            let mut finalized = false;
+            assert!(stop_microphone(
+                &mut mic,
+                true,
+                &mut finalized,
+                |(), _| (Err(error.into()), true, false),
+                |finalized| {
+                    *finalized = true;
+                    Ok(())
+                },
+            ));
+            assert!(!finalized);
+        }
     }
 
     #[test]

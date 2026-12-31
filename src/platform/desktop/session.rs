@@ -50,6 +50,7 @@ impl Ui {
             self.fail("Không bắt đầu được tác vụ.", &error.to_string());
             return false;
         }
+        self.live.lost_banner = None;
         self.cues.clear();
         self.partial = None;
         self.show_partial(None);
@@ -455,6 +456,7 @@ impl Ui {
         match result {
             Ok(()) => {
                 self.unsaved = false;
+                self.live.lost_banner = None;
                 self.success(&format!("✓ Đã xuất {}", path.display()));
                 true
             }

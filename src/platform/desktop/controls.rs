@@ -93,7 +93,13 @@ impl Ui {
                 WS_EX_CLIENTEDGE,
                 EDIT,
             )?,
-            end: button(w!("Về cuối"), END)?,
+            end: child(
+                w!("BUTTON"),
+                w!("Về cuối"),
+                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                none,
+                END,
+            )?,
             partial_box: edit(
                 WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
                 WS_EX_CLIENTEDGE,
@@ -167,6 +173,7 @@ impl Ui {
                 colors.insert(ui.partial_box.0 as usize, (Kind::Face, Kind::Partial));
             });
         }
+        end_button::install(ui.end)?;
         ui.tips();
         ui.layout(true);
         ui.controls();
@@ -287,11 +294,14 @@ impl Ui {
         self.scroll_button();
     }
 
-    /// "Về cuối" floats over the transcript only while the user scrolled up.
+    /// The transcript viewport stays fixed when the end button appears or disappears.
     pub(super) fn scroll_button(&self) {
         // SAFETY: read-only queries on live controls.
         unsafe {
             let visible = !self.at_end() && unsafe_text_len(self.edit) != 0;
+            if !visible && GetFocus() == self.end {
+                let _ = SetFocus(Some(self.edit));
+            }
             let _ = ShowWindow(self.end, if visible { SW_SHOW } else { SW_HIDE });
         }
     }

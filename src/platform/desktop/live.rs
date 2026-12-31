@@ -9,7 +9,7 @@ pub(super) struct Live {
     devices: Vec<Endpoint>,
     /// Explicitly chosen endpoint id; survives refreshes while still present.
     chosen: Option<String>,
-    lost_banner: Option<Banner>,
+    pub(super) lost_banner: Option<Banner>,
     pub(super) headphones_dismissed: bool,
     gaps: u64,
     anchor: Option<(u64, u64)>,

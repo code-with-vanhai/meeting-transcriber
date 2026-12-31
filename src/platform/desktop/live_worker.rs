@@ -396,16 +396,14 @@ fn recognize(
                     |channel, feed| {
                         let deadline = Instant::now() + STOP_GRACE;
                         let tail = channel.join();
+                        let preserve = preserve_tail(true, &[&tail.result]);
                         let (decode, skipped) = tail.finish(
                             feed,
-                            if tail.result.is_ok() {
-                                deadline
-                            } else {
-                                Instant::now()
-                            },
+                            if preserve { deadline } else { Instant::now() },
                             &updates.closing,
                         );
-                        (tail.result.and(decode), skipped)
+                        let flush = preserve && decode.is_ok() && !updates.closing.load(Relaxed);
+                        (tail.result.and(decode), skipped, flush)
                     },
                     Feed::flush,
                 );

@@ -223,9 +223,9 @@ fn drain(
 
 fn stream_error(error: windows::core::Error) -> io::Error {
     let kind = match error.code() {
-        AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED => {
-            io::ErrorKind::NotConnected
-        }
+        AUDCLNT_E_DEVICE_INVALIDATED
+        | AUDCLNT_E_RESOURCES_INVALIDATED
+        | AUDCLNT_E_SERVICE_NOT_RUNNING => io::ErrorKind::NotConnected,
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, error)

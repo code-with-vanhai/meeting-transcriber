@@ -11,6 +11,7 @@ const LIVE_TAIL: usize = RATE * 4;
 const VAD_CHUNK: usize = 512;
 const INITIAL_IDLE: usize = RATE * 4;
 const SPOKEN_IDLE: usize = RATE * 20;
+const MAX_UNCOMMITTED: u64 = RATE as u64 * 45;
 const FRAME: usize = RATE * 40 / 1000;
 // A conservative wake threshold: the decoder still decides whether to emit text.
 const WAKE_PROBABILITY: f32 = 0.2;
@@ -31,6 +32,7 @@ pub(super) struct Recognizer<'a> {
     start: u64,
     heard: u64,
     last_text: u64,
+    committed_through: u64,
     quiet: usize,
     lead: VecDeque<f32>,
     vad: VadState,
@@ -52,6 +54,7 @@ impl<'a> Recognizer<'a> {
             start: 0,
             heard: 0,
             last_text: 0,
+            committed_through: 0,
             quiet: 0,
             lead: VecDeque::with_capacity(LEAD_CAPACITY),
             vad: VadState::new(),
@@ -205,6 +208,7 @@ impl<'a> Recognizer<'a> {
                 };
                 self.lead.drain(..self.lead.len().saturating_sub(lead));
                 self.start = self.heard - self.lead.len() as u64;
+                self.committed_through = self.start;
                 self.last_text = self.heard;
                 self.quiet = 0;
                 let offset = self.offset();
@@ -216,8 +220,13 @@ impl<'a> Recognizer<'a> {
                 }
                 self.session = Some(session);
             }
+            // Only a commit trims TinyASR's decoder history. A changing
+            // partial cannot extend the hard deadline for uncommitted audio.
+            let limit = input
+                .len()
+                .min((MAX_UNCOMMITTED - (self.heard - self.committed_through)) as usize);
             let mut n = 0;
-            for &sample in input {
+            for &sample in &input[..limit] {
                 n += 1;
                 self.quiet = if quiet(sample) { self.quiet + 1 } else { 0 };
                 if self.quiet == tail {
@@ -227,7 +236,7 @@ impl<'a> Recognizer<'a> {
             self.feed(&input[..n], emit);
             self.remember(&input[..n]);
             self.heard += n as u64;
-            if self.quiet == tail {
+            if self.quiet == tail || self.heard - self.committed_through == MAX_UNCOMMITTED {
                 self.close(emit);
             }
             input = &input[n..];
@@ -270,6 +279,14 @@ impl<'a> Recognizer<'a> {
         let offset = self.offset();
         if let Some(session) = &mut self.session {
             for event in session.push(samples) {
+                if let Event::Commit(words) = &event {
+                    if let Some(word) = words.last() {
+                        let end = self.start + (f64::from(word.end) * RATE as f64) as u64;
+                        self.committed_through = self
+                            .committed_through
+                            .max(end.min(self.heard + samples.len() as u64));
+                    }
+                }
                 emit(event, offset);
             }
         }
@@ -330,6 +347,22 @@ mod tests {
         assert_eq!(engine.heard - before, 100 * VAD_CHUNK as u64);
         assert_eq!(engine.pending, 17);
         assert!(engine.lead.iter().all(|sample| *sample == 0.0));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires locally provisioned Vietnamese model"]
+    fn hard_limit_reopens_even_if_text_progress_is_recent() -> io::Result<()> {
+        let model_dir = std::env::var_os("MT_TEST_MODELS")
+            .ok_or_else(|| io::Error::other("set MT_TEST_MODELS"))?;
+        let models = asr::models(model_dir.as_ref(), Language::Vietnamese)?;
+        let mut engine = Recognizer::new(&models, Language::Vietnamese, true)?;
+        engine.heard = MAX_UNCOMMITTED - 32;
+        engine.last_text = engine.heard;
+        engine.scored_block(&[0.0001; VAD_CHUNK], 0.9, &mut |_, _| {})?;
+        assert_eq!(engine.heard, MAX_UNCOMMITTED - 32 + VAD_CHUNK as u64);
+        assert_eq!(engine.start, MAX_UNCOMMITTED - 32);
+        assert!(engine.session.is_some() && !engine.dormant);
         Ok(())
     }
 
