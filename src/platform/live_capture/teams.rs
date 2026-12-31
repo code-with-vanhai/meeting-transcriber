@@ -2,8 +2,9 @@
 //! never waits for them, and at most one probe can be outstanding process-wide.
 use std::{
     collections::{HashSet, VecDeque},
+    io::{self, Write},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc, Mutex,
     },
     thread,
@@ -20,8 +21,8 @@ use windows::{
         },
         UI::{
             Accessibility::{
-                CUIAutomation, IUIAutomation, IUIAutomationCondition, TreeScope_Descendants,
-                UIA_AutomationIdPropertyId,
+                CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
+                TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_NamePropertyId,
             },
             WindowsAndMessaging::{
                 EnumChildWindows, EnumWindows, GetClassNameW, GetWindowThreadProcessId,
@@ -31,10 +32,13 @@ use windows::{
 };
 
 use super::{now, sessions, Apartment};
-use crate::core::teams_mic::{parse, Call, Endpoints, Reading, Signal, Source, State, LIMIT};
+use crate::core::{
+    live_time::TICKS_PER_SAMPLE,
+    teams_mic::{parse, Admission, Call, Endpoints, Reading, Signal, Source, State, LIMIT},
+};
 
 const PERIOD: Duration = Duration::from_millis(100);
-const HISTORY: usize = 32;
+const HISTORY: usize = 40;
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 struct Lease;
@@ -49,6 +53,74 @@ impl Drop for Lease {
 struct Shared {
     stop: AtomicBool,
     snapshot: Mutex<Snapshot>,
+    metrics: Option<Arc<ProbeMetrics>>,
+}
+
+#[derive(Default)]
+pub(in crate::platform) struct ProbeMetrics {
+    polls: [AtomicU64; 6],
+    total_ticks: AtomicU64,
+    max_ticks: AtomicU64,
+    snapshot_busy: AtomicU64,
+    incomplete_capture: AtomicU64,
+    uia_error: AtomicU64,
+    over_limit: AtomicU64,
+    audio_samples: [AtomicU64; Admission::NAMES.len()],
+}
+
+impl ProbeMetrics {
+    fn read(&self, state: State, ticks: u64) {
+        self.total_ticks.fetch_add(ticks, Relaxed);
+        self.max_ticks.fetch_max(ticks, Relaxed);
+        self.polls[state as usize].fetch_add(1, Relaxed);
+    }
+
+    pub(in crate::platform) fn audio(&self, admission: Admission, samples: usize) {
+        self.audio_samples[admission as usize].fetch_add(samples as u64, Relaxed);
+    }
+
+    pub(in crate::platform) fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        let counts = self.polls.each_ref().map(|count| count.load(Relaxed));
+        let count: u64 = counts.iter().sum();
+        let avg_us = self
+            .total_ticks
+            .load(Relaxed)
+            .checked_div(count)
+            .unwrap_or(0)
+            / 10;
+        write!(
+            output,
+            " mic_poll_avg_us={avg_us} mic_poll_max_us={} mic_snapshot_busy={}",
+            self.max_ticks.load(Relaxed) / 10,
+            self.snapshot_busy.load(Relaxed)
+        )?;
+        for (state, count) in ["unknown", "muted", "live", "outside", "ended", "no_device"]
+            .into_iter()
+            .zip(counts)
+        {
+            write!(output, " mic_poll_{state}={count}")?;
+        }
+        write!(
+            output,
+            " mic_poll_incomplete_capture={} mic_poll_uia_error={} mic_poll_over_limit={}",
+            self.incomplete_capture.load(Relaxed),
+            self.uia_error.load(Relaxed),
+            self.over_limit.load(Relaxed)
+        )?;
+        for (reason, samples) in Admission::NAMES.into_iter().zip(&self.audio_samples) {
+            let prefix = if reason == "admitted" {
+                "mic"
+            } else {
+                "mic_withheld"
+            };
+            write!(
+                output,
+                " {prefix}_{reason}_ms={}",
+                samples.load(Relaxed) * TICKS_PER_SAMPLE / 10_000
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -61,8 +133,11 @@ pub(in crate::platform) struct Snapshot {
 pub(in crate::platform) struct Monitor(Arc<Shared>);
 
 impl Monitor {
-    pub(in crate::platform) fn start() -> Self {
-        let shared = Arc::new(Shared::default());
+    pub(in crate::platform) fn start(metrics: Option<Arc<ProbeMetrics>>) -> Self {
+        let shared = Arc::new(Shared {
+            metrics,
+            ..Shared::default()
+        });
         let worker = Arc::clone(&shared);
         let _ = thread::Builder::new()
             .name("teams-mic-probe".into())
@@ -83,10 +158,23 @@ impl Monitor {
 
     pub(in crate::platform) fn read(&self, into: &mut Snapshot) {
         if let Ok(snapshot) = self.0.snapshot.try_lock() {
-            into.route.clone_from(&snapshot.route);
-            into.generation = snapshot.generation;
-            into.readings.clear();
-            into.readings.extend(snapshot.readings.iter().copied());
+            if snapshot.generation != into.generation
+                || snapshot.readings.back().map(|read| read.end)
+                    != into.readings.back().map(|read| read.end)
+            {
+                into.route.clone_from(&snapshot.route);
+                into.generation = snapshot.generation;
+                into.readings.clear();
+                into.readings.extend(snapshot.readings.iter().copied());
+            }
+        } else if let Some(metrics) = &self.0.metrics {
+            metrics.snapshot_busy.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(in crate::platform) fn record_audio(&self, admission: Admission, samples: usize) {
+        if let Some(metrics) = &self.0.metrics {
+            metrics.audio(admission, samples);
         }
     }
 }
@@ -141,9 +229,22 @@ fn poll(shared: &Shared) {
                         (failure(), failure())
                     }
                 };
+                if let Some(metrics) = &shared.metrics {
+                    if observed.is_none() {
+                        metrics.incomplete_capture.fetch_add(1, Relaxed);
+                    }
+                    if a.failed || b.failed {
+                        metrics.uia_error.fetch_add(1, Relaxed);
+                    }
+                }
                 call.sample(true, a, b, c)
             }
-            Err(_) => State::Unknown,
+            Err(_) => {
+                if let Some(metrics) = &shared.metrics {
+                    metrics.incomplete_capture.fetch_add(1, Relaxed);
+                }
+                State::Unknown
+            }
         };
         let default = if state == State::Outside {
             let default = enumerator
@@ -166,11 +267,22 @@ fn poll(shared: &Shared) {
             None
         };
         let Ok(end) = now() else { return };
-        if end.saturating_sub(start) > LIMIT {
-            state = State::Unknown;
+        let duration = end.saturating_sub(start);
+        if duration > LIMIT && state != State::Ended {
+            // A stale affirmative reading cannot re-open the gate. Explicit
+            // mute is contrary evidence even when the provider returned late.
+            if state != State::Muted {
+                state = State::Unknown;
+            }
             observed = None;
         }
         let state = endpoints.observe(state, observed, default);
+        if let Some(metrics) = &shared.metrics {
+            if duration > LIMIT {
+                metrics.over_limit.fetch_add(1, Relaxed);
+            }
+            metrics.read(state, duration);
+        }
         if let Ok(mut snapshot) = shared.snapshot.lock() {
             if snapshot.generation != endpoints.generation() {
                 snapshot.route = endpoints.route().cloned();
@@ -196,6 +308,7 @@ struct Automation {
     api: IUIAutomation,
     button: IUIAutomationCondition,
     icon: IUIAutomationCondition,
+    names: IUIAutomationCacheRequest,
 }
 
 impl Automation {
@@ -208,7 +321,14 @@ impl Automation {
             };
             let button = condition("microphone-button")?;
             let icon = condition("SystemTrayIcon")?;
-            Ok(Self { api, button, icon })
+            let names = api.CreateCacheRequest()?;
+            names.AddProperty(UIA_NamePropertyId)?;
+            Ok(Self {
+                api,
+                button,
+                icon,
+                names,
+            })
         }
     }
 
@@ -293,7 +413,8 @@ impl Automation {
         // SAFETY: All UIA objects are local to the COM probe thread; never invoke a control.
         unsafe {
             let root = self.api.ElementFromHandle(hwnd)?;
-            let elements = root.FindAll(TreeScope_Descendants, condition)?;
+            // Capture names within the search; the elements are discarded after this poll.
+            let elements = root.FindAllBuildCache(TreeScope_Descendants, condition, &self.names)?;
             let count = elements.Length()?;
             if count > 0 && matches!(source, Source::Button) {
                 call.observe();
@@ -301,7 +422,7 @@ impl Automation {
             for index in 0..count {
                 match elements
                     .GetElement(index)
-                    .and_then(|element| element.CurrentName())
+                    .and_then(|element| element.CachedName())
                 {
                     Ok(name) => {
                         if let Some(label) = parse(source, &name.to_string()) {

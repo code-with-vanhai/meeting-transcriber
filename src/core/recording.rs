@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use super::live_time::{MIC_SILENCE_GUARD, SILENCE_GUARD, TICKS_PER_SAMPLE};
+use super::live_time::{trim_before_origin, MIC_SILENCE_GUARD, SILENCE_GUARD, TICKS_PER_SAMPLE};
 
 pub(crate) mod mp4;
 
@@ -87,7 +87,7 @@ impl Input {
 
 struct Source {
     inbox: Inbox,
-    pending: Option<(u64, Vec<i16>)>,
+    pending: Option<(u64, usize, Vec<i16>)>,
     closed: bool,
 }
 
@@ -103,8 +103,8 @@ impl Source {
     // Returns the first sample at which this source must be polled again.
     // Empty queues do not hold back the other source beyond the QPC guard.
     fn limit(&mut self, origin: u64, cursor: u64, idle: u64) -> u64 {
-        if let Some((start, samples)) = &self.pending {
-            let end = start + samples.len() as u64;
+        if let Some((start, trim, samples)) = &self.pending {
+            let end = start + (samples.len() - trim) as u64;
             if end > cursor {
                 return end;
             }
@@ -117,10 +117,11 @@ impl Source {
         for _ in 0..16 {
             match self.inbox.receiver.try_recv() {
                 Ok(packet) => {
-                    let start = sample_at(origin, packet.time);
-                    let end = start + packet.samples.len() as u64;
-                    if end > cursor {
-                        self.pending = Some((start, packet.samples));
+                    let trim = trim_before_origin(origin, packet.time, packet.samples.len());
+                    let start = sample_at(origin, packet.time + trim as u64 * TICKS_PER_SAMPLE);
+                    let end = start + (packet.samples.len() - trim) as u64;
+                    if trim < packet.samples.len() && end > cursor {
+                        self.pending = Some((start, trim, packet.samples));
                         return end;
                     }
                 }
@@ -135,11 +136,11 @@ impl Source {
     }
 
     fn sample(&self, at: u64) -> i32 {
-        self.pending.as_ref().map_or(0, |(start, pcm)| {
+        self.pending.as_ref().map_or(0, |(start, trim, pcm)| {
             if at < *start {
                 0
             } else {
-                i32::from(pcm[(at - start) as usize])
+                i32::from(pcm[trim + (at - start) as usize])
             }
         })
     }

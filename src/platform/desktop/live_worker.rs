@@ -5,6 +5,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering::Relaxed},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
+        Arc,
     },
     thread::{self, ScopedJoinHandle},
     time::{Duration, Instant},
@@ -19,7 +20,7 @@ use crate::{
         live_delivery::{capture_result, drain_tail, preserve_tail, stop_microphone, Update},
         live_time::{AudioBudget, Timeline, MIC_SILENCE_GUARD, SILENCE_GUARD, TICKS_PER_SAMPLE},
         recording::{Input, Request},
-        teams_mic::{admit_timestamp, bracket, MicRetry, State, LIMIT},
+        teams_mic::{admit_timestamp, bracket, display_state, Admission, MicRetry, State, LIMIT},
         Cue,
     },
     platform::{
@@ -27,7 +28,7 @@ use crate::{
         asr_turn::Recognizer,
         live_capture::{
             self,
-            teams::{Monitor, Snapshot},
+            teams::{Monitor, ProbeMetrics, Snapshot},
             CaptureEvent, Source,
         },
     },
@@ -37,6 +38,9 @@ const QUEUE: usize = 2048;
 const MIC_BATCH: usize = 16;
 const TICK: Duration = Duration::from_millis(40);
 const STOP_GRACE: Duration = Duration::from_millis(750);
+const MIC_STOP_GRACE: Duration = Duration::from_millis(MIC_SILENCE_GUARD / 10_000);
+const MIC_PENDING_SAMPLES: usize = (MIC_SILENCE_GUARD / TICKS_PER_SAMPLE) as usize;
+const MIC_PENDING_PACKETS: usize = 1024;
 const UI: Duration = Duration::from_millis(250);
 const METRICS: Duration = Duration::from_secs(1);
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
@@ -60,15 +64,17 @@ struct MicGate<'a> {
     status: &'a AtomicU8,
     snapshot: Snapshot,
     pending: VecDeque<Packet>,
+    pending_samples: usize,
 }
 
 impl<'a> MicGate<'a> {
-    fn start(status: &'a AtomicU8) -> Self {
+    fn start(status: &'a AtomicU8, metrics: Option<Arc<ProbeMetrics>>) -> Self {
         Self {
-            monitor: Monitor::start(),
+            monitor: Monitor::start(metrics),
             status,
             snapshot: Snapshot::default(),
             pending: VecDeque::new(),
+            pending_samples: 0,
         }
     }
 
@@ -87,18 +93,21 @@ impl<'a> MicGate<'a> {
             .back()
             .filter(|last| now.saturating_sub(last.end) < LIMIT)
             .map_or(State::Unknown, |last| last.state);
-        let display = if changed && matches!(state, State::Live | State::Outside) {
+        let display = display_state(self.snapshot.readings.iter().rev().copied(), now);
+        let display = if changed && matches!(display, State::Live | State::Outside) {
             State::Unknown
         } else {
-            state
+            display
         };
         self.status.store(display as u8, Relaxed);
         while let Some(packet) = self.pending.front() {
             let end = packet
                 .time
                 .saturating_add(packet.samples.len() as u64 * TICKS_PER_SAMPLE);
-            let decision = if changed || !admit_timestamp(state, packet.timestamp_error) {
-                Some(false)
+            let decision = if changed {
+                Some(Admission::Route)
+            } else if !admit_timestamp(state, packet.timestamp_error) {
+                Some(Admission::Timestamp)
             } else {
                 bracket(
                     self.snapshot.readings.iter().copied(),
@@ -107,13 +116,22 @@ impl<'a> MicGate<'a> {
                     now,
                 )
             };
-            if decision.is_none() && !ending && self.pending.len() < 128 {
-                break;
-            }
+            let decision = match decision {
+                Some(decision) => decision,
+                None if ending => Admission::Tail,
+                None if self.pending.len() >= MIC_PENDING_PACKETS
+                    || self.pending_samples > MIC_PENDING_SAMPLES =>
+                {
+                    Admission::Capacity
+                }
+                None => break,
+            };
             let Some(mut packet) = self.pending.pop_front() else {
                 break;
             };
-            packet.withheld = decision != Some(true);
+            self.pending_samples -= packet.samples.len();
+            self.monitor.record_audio(decision, packet.samples.len());
+            packet.withheld = decision != Admission::Admitted;
             if packet.withheld {
                 packet.samples.fill(0);
             }
@@ -163,6 +181,7 @@ fn capture_mic(
                     if let Some(name) = name.take() {
                         let _ = tx.send(Event::MicDevice(Some(name)));
                     }
+                    gate.pending_samples += samples.len();
                     gate.pending.push_back(Packet {
                         time,
                         samples: samples.to_vec(),
@@ -505,10 +524,11 @@ struct Metrics {
     file: io::BufWriter<std::fs::File>,
     last: Instant,
     lag_max_ms: u64,
+    mic: Option<Arc<ProbeMetrics>>,
 }
 
 impl Metrics {
-    fn open() -> io::Result<Option<Self>> {
+    fn open(recording: bool) -> io::Result<Option<Self>> {
         let Some(path) = std::env::var_os(METRICS_ENV).filter(|path| !path.is_empty()) else {
             return Ok(None);
         };
@@ -517,6 +537,7 @@ impl Metrics {
             file: io::BufWriter::new(file),
             last: Instant::now(),
             lag_max_ms: 0,
+            mic: recording.then(Arc::default),
         }))
     }
 
@@ -551,8 +572,21 @@ impl Metrics {
                 )?;
             }
         }
+        if let Some(mic) = &self.mic {
+            mic.write(&mut self.file)?;
+        }
         writeln!(self.file)?;
         self.file.flush()
+    }
+
+    fn mic_tail(&mut self) -> io::Result<()> {
+        if let Some(mic) = &self.mic {
+            write!(self.file, "mic_final")?;
+            mic.write(&mut self.file)?;
+            writeln!(self.file)?;
+            self.file.flush()?;
+        }
+        Ok(())
     }
 }
 
@@ -581,7 +615,7 @@ fn recognize(
     tx: &SyncSender<Event>,
 ) -> io::Result<Outcome> {
     let models = load(lang)?;
-    let mut metrics = Metrics::open()?;
+    let mut metrics = Metrics::open(recording.is_some())?;
     let origin = live_capture::now()?;
     let mut speaker_feed = Feed::new(Recognizer::new(&models, lang, true)?, origin, "");
     let mut mic_feed = recording
@@ -621,7 +655,13 @@ fn recognize(
         let mut microphone = mic_feed.as_ref().map(|_| {
             Channel::start(
                 scope,
-                ChannelSource::Mic(MicGate::start(&updates.mic_state), tx),
+                ChannelSource::Mic(
+                    MicGate::start(
+                        &updates.mic_state,
+                        metrics.as_ref().and_then(|metrics| metrics.mic.clone()),
+                    ),
+                    tx,
+                ),
                 stop,
                 &mic_queued,
                 &wake,
@@ -681,7 +721,7 @@ fn recognize(
                     mic_ended,
                     feed,
                     |channel, feed| {
-                        let deadline = Instant::now() + STOP_GRACE;
+                        let deadline = Instant::now() + MIC_STOP_GRACE;
                         let tail = channel.join();
                         if let Err(error) = &tail.result {
                             report_mic_loss(tx, error);
@@ -747,7 +787,15 @@ fn recognize(
         let (speaker_decode, speaker_skipped) =
             speaker.finish(&mut speaker_feed, deadline, &updates.closing);
         let (mic_decode, mic_skipped) = match microphone.as_ref().zip(mic_feed.as_mut()) {
-            Some((tail, feed)) => tail.finish(feed, deadline, &updates.closing),
+            Some((tail, feed)) => {
+                let mic_deadline = stopped_at
+                    + if preserve {
+                        MIC_STOP_GRACE
+                    } else {
+                        Duration::ZERO
+                    };
+                tail.finish(feed, mic_deadline, &updates.closing)
+            }
             None => (Ok(()), false),
         };
         let flush = if preserve && !updates.closing.load(Relaxed) {
@@ -766,8 +814,16 @@ fn recognize(
             Ok(())
         };
         cues.extend(take_ready(&mut speaker_feed, mic_feed.as_mut()));
+        let metrics_result = metrics.as_mut().map_or(Ok(()), Metrics::mic_tail);
         let result = capture_result(
-            [run, speaker.result, speaker_decode, mic_decode, flush],
+            [
+                run,
+                speaker.result,
+                speaker_decode,
+                mic_decode,
+                flush,
+                metrics_result,
+            ],
             speaker_skipped || mic_skipped,
         );
         (result, user_stopped)

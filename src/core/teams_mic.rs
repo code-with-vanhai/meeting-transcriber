@@ -130,7 +130,7 @@ impl Call {
 
 // The maximum time we will hold audio waiting for the second reading, and the
 // maximum span of a usable bracket, both on the WASAPI 100 ns clock.
-pub(crate) const LIMIT: u64 = 4_500_000;
+pub(crate) const LIMIT: u64 = 15_000_000;
 
 #[derive(Default)]
 pub(crate) struct Endpoints {
@@ -242,39 +242,99 @@ pub(crate) struct Reading {
     pub state: State,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum Admission {
+    Admitted,
+    Muted,
+    StateChange,
+    NoBefore,
+    Timeout,
+    Span,
+    #[cfg(all(windows, feature = "desktop"))]
+    Route,
+    #[cfg(all(windows, feature = "desktop"))]
+    Timestamp,
+    #[cfg(all(windows, feature = "desktop"))]
+    Capacity,
+    #[cfg(all(windows, feature = "desktop"))]
+    Tail,
+}
+
+#[cfg(all(windows, feature = "desktop"))]
+impl Admission {
+    pub const NAMES: [&'static str; 10] = [
+        "admitted",
+        "muted",
+        "state_change",
+        "no_before",
+        "timeout",
+        "span",
+        "route",
+        "timestamp",
+        "capacity",
+        "tail",
+    ];
+}
+
+pub(crate) fn display_state(readings: impl Iterator<Item = Reading>, now: u64) -> State {
+    readings
+        .take_while(|read| now.saturating_sub(read.end) < LIMIT)
+        .find(|read| read.state != State::Unknown)
+        .map_or(State::Unknown, |read| read.state)
+}
+
 pub(crate) fn bracket(
     readings: impl DoubleEndedIterator<Item = Reading>,
     start: u64,
     end: u64,
     now: u64,
-) -> Option<bool> {
-    // The last complete read before the packet and the first read starting
-    // after it must agree; any intervening contrary read invalidates the pair.
-    let mut readings = readings.rev();
-    let mut after = None;
-    let mut state = None;
-    let mut consistent = true;
-    for read in &mut readings {
+) -> Option<Admission> {
+    // Unknown is not an observation of mute or of live. Skip it but never
+    // extend the interval between two conclusive observations past LIMIT.
+    let mut after: Option<Reading> = None;
+    let mut contrary = None;
+    for read in readings.rev().filter(|r| r.state != State::Unknown) {
         if read.start >= end {
             after = Some(read);
-            state = Some(read.state);
-            consistent = true;
+            contrary = (!matches!(read.state, State::Live | State::Outside)).then_some(
+                if read.state == State::Muted {
+                    Admission::Muted
+                } else {
+                    Admission::StateChange
+                },
+            );
         } else if let Some(after) = after {
-            consistent &= state == Some(read.state);
+            if read.state != after.state {
+                let reason = if read.state == State::Muted {
+                    Admission::Muted
+                } else {
+                    Admission::StateChange
+                };
+                if contrary != Some(Admission::Muted) {
+                    contrary = Some(reason);
+                }
+            }
             if read.end <= start {
-                return Some(
-                    consistent
-                        && matches!(read.state, State::Live | State::Outside)
-                        && after.end.saturating_sub(read.start) <= LIMIT,
-                );
+                return Some(contrary.unwrap_or_else(|| {
+                    if after.end.saturating_sub(read.start) <= LIMIT {
+                        Admission::Admitted
+                    } else {
+                        Admission::Span
+                    }
+                }));
             }
         }
     }
-    if after.is_some() || now.saturating_sub(end) >= LIMIT {
-        Some(false)
-    } else {
-        None
-    }
+    contrary.or_else(|| {
+        if after.is_some() {
+            Some(Admission::NoBefore)
+        } else if now.saturating_sub(end) >= LIMIT {
+            Some(Admission::Timeout)
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(test)]
@@ -601,28 +661,129 @@ mod tests {
         };
         assert_eq!(
             bracket([live(0), live(20), live(40)].into_iter(), 15, 35, 50),
-            Some(true)
+            Some(Admission::Admitted)
         );
         assert_eq!(
             bracket([live(0), live(20), muted, live(60)].into_iter(), 15, 55, 70),
-            Some(false)
+            Some(Admission::Muted)
         );
         assert_eq!(
             bracket([live(0), live(20)].into_iter(), 5, 15, 30),
-            Some(false)
+            Some(Admission::NoBefore)
         );
         assert_eq!(
             bracket([outside, live(20)].into_iter(), 15, 19, 30),
-            Some(false)
+            Some(Admission::StateChange)
         );
         assert_eq!(bracket([live(0)].into_iter(), 15, 19, 30), None);
         assert_eq!(
             bracket([live(0)].into_iter(), 15, 19, 19 + LIMIT),
-            Some(false)
+            Some(Admission::Timeout)
         );
         assert_eq!(
             bracket([live(0), live(LIMIT)].into_iter(), 15, 19, LIMIT + 10),
-            Some(false)
+            Some(Admission::Span)
+        );
+    }
+
+    #[test]
+    fn replay_slow_live_poll_and_one_missing_sample_without_chopping_audio() {
+        let reading = |start: u64, end: u64, state| Reading {
+            start: start * 10_000,
+            end: end * 10_000,
+            state,
+        };
+        let slow = reading(200, 700, State::Live);
+        let missing = reading(710, 790, State::Unknown);
+        let first = reading(0, 40, State::Live);
+        let last = reading(810, 860, State::Live);
+        let live = [first, slow, missing, last];
+        let muted = [
+            first,
+            slow,
+            Reading {
+                state: State::Muted,
+                ..missing
+            },
+            last,
+        ];
+        for start in (40..=800).step_by(10) {
+            let range = (start * 10_000, (start + 10) * 10_000);
+            assert_eq!(
+                bracket(live.into_iter(), range.0, range.1, last.end),
+                Some(Admission::Admitted)
+            );
+            let expected = if start + 10 <= 200 {
+                Admission::Admitted
+            } else {
+                Admission::Muted
+            };
+            assert_eq!(
+                bracket(muted.into_iter(), range.0, range.1, last.end),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            display_state(live[..3].iter().rev().copied(), missing.end),
+            State::Live
+        );
+        assert_eq!(
+            display_state(live[..3].iter().rev().copied(), slow.end + LIMIT),
+            State::Unknown
+        );
+        assert_eq!(
+            display_state(muted[..3].iter().rev().copied(), missing.end),
+            State::Muted
+        );
+    }
+
+    #[test]
+    fn missing_sample_can_wait_but_cannot_release_unbracketed_audio() {
+        let first = Reading {
+            start: 0,
+            end: 10,
+            state: State::Live,
+        };
+        let missing = Reading {
+            start: 25,
+            end: 30,
+            state: State::Unknown,
+        };
+        let later = Reading {
+            start: 40,
+            end: 50,
+            state: State::Live,
+        };
+        assert_eq!(bracket([first, missing].into_iter(), 11, 20, 31), None);
+        assert_eq!(
+            bracket([first, missing].into_iter(), 11, 20, 20 + LIMIT),
+            Some(Admission::Timeout)
+        );
+        assert_eq!(
+            bracket([first, missing, later].into_iter(), 11, 20, 50),
+            Some(Admission::Admitted)
+        );
+        // A device change clears the old generation; a post-switch read alone cannot admit.
+        assert_eq!(
+            bracket([later].into_iter(), 11, 20, 50),
+            Some(Admission::NoBefore)
+        );
+        assert_eq!(
+            bracket(
+                [
+                    first,
+                    Reading {
+                        state: State::Ended,
+                        ..missing
+                    },
+                    later
+                ]
+                .into_iter(),
+                11,
+                35,
+                50
+            ),
+            Some(Admission::StateChange)
         );
     }
 }

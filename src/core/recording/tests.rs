@@ -41,13 +41,25 @@ fn mix_preserves_solo_level_and_limits_overlap_without_wrap() {
 }
 
 #[test]
-fn mixer_does_not_overwrite_mic_waiting_550_ms_for_the_gate() {
+fn mixer_keeps_only_samples_at_or_after_the_origin() {
+    let (mut speaker, mic, mut mixer) = mixer();
+    speaker.packet(ORIGIN - 4 * TICKS_PER_SAMPLE, &[900; 4]);
+    speaker.packet(ORIGIN - 2 * TICKS_PER_SAMPLE, &[900, 900, 100, 200]);
+    speaker.packet(at(2), &[300, 400]);
+    drop((speaker, mic));
+    let mut block = [0; 4];
+    assert_eq!(mixer.poll(at(4), &mut block), Some(4));
+    assert_eq!(block, [100, 200, 300, 400]);
+}
+
+#[test]
+fn mixer_does_not_overwrite_mic_waiting_1550_ms_for_the_gate() {
     let (mut speaker, mut mic, mut mixer) = mixer();
     speaker.packet(at(0), &[800; 8]);
     let mut block = [0; 8];
-    assert_eq!(mixer.poll(ORIGIN + 5_500_000, &mut block), Some(0));
+    assert_eq!(mixer.poll(ORIGIN + 15_500_000, &mut block), Some(0));
     mic.packet(at(0), &[1600; 8]);
-    assert_eq!(mixer.poll(ORIGIN + 5_500_000, &mut block), Some(8));
+    assert_eq!(mixer.poll(ORIGIN + 15_500_000, &mut block), Some(8));
     assert_eq!(block, [2400; 8]);
 }
 
@@ -71,12 +83,13 @@ fn stalled_source_cannot_shift_speaker_or_end_recording_on_late_arrival() {
     let (mut speaker, mut mic, mut mixer) = mixer();
     speaker.packet(at(0), &[800; 4]);
     let mut block = [0; 4];
-    assert_eq!(mixer.poll(at(16_000), &mut block), Some(4));
+    let after_guard = ORIGIN + MIC_SILENCE_GUARD + 10 * TICKS_PER_SAMPLE;
+    assert_eq!(mixer.poll(after_guard, &mut block), Some(4));
     assert_eq!(block, [800; 4]);
     mic.packet(at(0), &[24_000; 3]); // completely stale
     mic.packet(at(2), &[1600; 4]); // last two samples still fit
     speaker.packet(at(4), &[2400; 4]);
-    assert_eq!(mixer.poll(at(16_000), &mut block), Some(4));
+    assert_eq!(mixer.poll(after_guard, &mut block), Some(4));
     assert_eq!(block, [4000, 4000, 2400, 2400]);
 }
 

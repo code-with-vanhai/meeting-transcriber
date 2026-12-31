@@ -33,9 +33,17 @@ impl AudioBudget {
 
 pub(crate) const TICKS_PER_SAMPLE: u64 = 625; // 16 kHz on the WASAPI 100 ns clock.
 pub(crate) const SILENCE_GUARD: u64 = 5_000_000; // Leave 500 ms for a packet still in flight.
-pub(crate) const MIC_SILENCE_GUARD: u64 = 8_000_000; // 450 ms gate, plus stream and consumer cadence.
+pub(crate) const MIC_SILENCE_GUARD: u64 = super::teams_mic::LIMIT + SILENCE_GUARD;
 const TIMESTAMP_JITTER: u64 = 32; // 2 ms; keep samples rather than trimming them.
 const DRIFT_TRIM: u64 = 64; // Up to 4 ms of overlap can be clock drift.
+
+/// Samples before the recording origin do not belong to the session.
+pub(crate) fn trim_before_origin(origin: u64, time: u64, len: usize) -> usize {
+    origin
+        .saturating_sub(time)
+        .div_ceil(TICKS_PER_SAMPLE)
+        .min(len as u64) as usize
+}
 
 /// A flagged time jump between active packets is evidence of lost audio. A
 /// silent packet or an idle endpoint restarting is not.
@@ -59,12 +67,16 @@ impl Timeline {
 
     /// Returns (silence to pad, leading samples to trim, interruption).
     pub(crate) fn align_packet(&self, time: u64, len: usize, lost: bool) -> (u64, usize, bool) {
-        let target = self.sample_at(time);
+        let pre = trim_before_origin(self.origin, time, len);
+        if pre == len {
+            return (0, len, false);
+        }
+        let target = self.sample_at(time + pre as u64 * TICKS_PER_SAMPLE);
         let overlap = self.fed.saturating_sub(target);
         if overlap <= TIMESTAMP_JITTER {
-            return (target.saturating_sub(self.fed), 0, lost);
+            return (target.saturating_sub(self.fed), pre, lost);
         }
-        let trim = overlap.min(len as u64) as usize;
+        let trim = overlap.min((len - pre) as u64) as usize + pre;
         (0, trim, lost || overlap > DRIFT_TRIM || trim == len)
     }
 
@@ -162,7 +174,7 @@ mod tests {
         for delay in [480, 550] {
             assert_eq!(
                 mic.align_mic(now - delay * 10_000, 160, false, false, false),
-                ((800 - delay) * 16, 0, false)
+                ((MIC_SILENCE_GUARD / 10_000 - delay) * 16, 0, false)
             );
         }
     }
@@ -182,6 +194,29 @@ mod tests {
         assert_eq!(
             mic.align_mic(1_950_000, 160, true, false, true),
             (0, 80, true)
+        );
+    }
+
+    #[test]
+    fn pre_origin_speaker_packets_do_not_shift_audio_or_raise_a_gap() {
+        let origin = 1_000_000;
+        let mut time = Timeline::new(origin);
+        assert_eq!(
+            time.align_packet(origin - 200_000, 160, true),
+            (0, 160, false)
+        );
+        assert_eq!(
+            time.align_packet(origin - 50_000, 160, false),
+            (0, 80, false)
+        );
+        time.advance(80);
+        assert_eq!(
+            time.align_packet(origin + 50_000, 160, false),
+            (0, 0, false)
+        );
+        assert_eq!(
+            time.align_packet(origin + 100_000, 160, true),
+            (80, 0, true)
         );
     }
 
