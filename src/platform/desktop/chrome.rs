@@ -693,7 +693,7 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
             };
             chat_view::draw_text(dc, &data[..n], &mut title, DT_SINGLELINE | DT_NOPREFIX);
             let hint = if state.checked {
-                w!("Lưu một tệp gồm âm thanh máy tính và micro của bạn, kể cả khi bạn tắt micro trong Teams.")
+                w!("Lưu âm thanh máy tính và micro vào một tệp. Trong Teams, chỉ ghi micro khi xác nhận mic đang bật.")
             } else {
                 w!("Không lưu âm thanh. Micro sẽ không được mở.")
             };

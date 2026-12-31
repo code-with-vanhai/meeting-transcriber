@@ -16,6 +16,8 @@ pub(crate) mod recording;
 pub(crate) mod recording_status;
 #[cfg(any(test, all(windows, feature = "desktop")))]
 pub(crate) mod source;
+#[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) mod teams_mic;
 #[cfg(all(windows, feature = "desktop"))]
 pub(crate) use export::{clock, desktop_srt, desktop_text, desktop_text_suffix};
 pub(crate) use export::{srt, txt};

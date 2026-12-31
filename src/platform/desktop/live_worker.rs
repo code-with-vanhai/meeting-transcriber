@@ -1,8 +1,9 @@
 use std::{
+    collections::VecDeque,
     fs::OpenOptions,
     io::{self, Write},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, Ordering::Relaxed},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
     thread::{self, ScopedJoinHandle},
@@ -16,14 +17,15 @@ use super::{load, Event, LiveUpdates};
 use crate::{
     core::{
         live_delivery::{capture_result, drain_tail, preserve_tail, stop_microphone, Update},
-        live_time::{AudioBudget, Timeline},
+        live_time::{AudioBudget, Timeline, TICKS_PER_SAMPLE},
         recording::{Input, Request},
+        teams_mic::{bracket, Reading, State, LIMIT},
         Cue,
     },
     platform::{
         asr::{self, Language},
         asr_turn::Recognizer,
-        live_capture,
+        live_capture::{self, teams::Monitor},
     },
 };
 
@@ -45,6 +47,59 @@ struct Packet {
     time: u64,
     samples: Vec<i16>,
     discontinuity: bool,
+    withheld: bool,
+}
+
+struct MicGate<'a> {
+    monitor: Monitor,
+    status: &'a AtomicU8,
+    readings: VecDeque<Reading>,
+    pending: VecDeque<Packet>,
+}
+
+impl<'a> MicGate<'a> {
+    fn start(status: &'a AtomicU8) -> Self {
+        Self {
+            monitor: Monitor::start(),
+            status,
+            readings: VecDeque::new(),
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn release(
+        &mut self,
+        now: u64,
+        ending: bool,
+        mut emit: impl FnMut(Packet) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.monitor.read(&mut self.readings);
+        let state = self
+            .readings
+            .back()
+            .filter(|last| now.saturating_sub(last.end) < LIMIT)
+            .map_or(State::Unknown, |last| last.state);
+        self.status.store(state as u8, Relaxed);
+        while let Some(packet) = self.pending.front() {
+            let end = packet
+                .time
+                .saturating_add(packet.samples.len() as u64 * TICKS_PER_SAMPLE);
+            let decision = bracket(self.readings.iter().copied(), packet.time, end, now);
+            // Bound both time and packet count, even if timestamps are discontinuous.
+            if decision.is_none() && !ending && self.pending.len() < 128 {
+                break;
+            }
+            let Some(mut packet) = self.pending.pop_front() else {
+                break;
+            };
+            packet.withheld = decision != Some(true);
+            if packet.withheld {
+                packet.samples.fill(0);
+            }
+            emit(packet)?;
+        }
+        Ok(())
+    }
 }
 
 struct Channel<'scope> {
@@ -60,35 +115,55 @@ impl<'scope> Channel<'scope> {
         stop: &'scope AtomicBool,
         queued: &'scope AudioBudget,
         wake: &'scope SyncSender<()>,
+        gate: Option<MicGate<'scope>>,
         on_started: impl FnOnce() -> Input + Send + 'scope,
     ) -> Self {
         let (send, inbox) = mpsc::sync_channel(QUEUE);
         let handle = scope.spawn(move || {
+            let enqueue = |recording: &mut Input, packet: Packet| {
+                let n = packet.samples.len() as u64;
+                if !queued.reserve(n) {
+                    return Err(overload());
+                }
+                recording.packet(packet.time, &packet.samples);
+                send.try_send(packet).map_err(|error| {
+                    queued.release(n);
+                    match error {
+                        mpsc::TrySendError::Full(_) => overload(),
+                        mpsc::TrySendError::Disconnected(_) => {
+                            io::Error::new(io::ErrorKind::Interrupted, "Phiên chép đã đóng.")
+                        }
+                    }
+                })?;
+                let _ = wake.try_send(());
+                Ok(())
+            };
             let result = live_capture::capture(
                 id,
                 stop,
-                on_started,
-                |recording, time, samples, discontinuity| {
-                    let n = samples.len() as u64;
-                    if !queued.reserve(n) {
-                        return Err(overload());
-                    }
-                    send.try_send(Packet {
+                || (on_started(), gate),
+                |(recording, gate), time, samples, discontinuity| {
+                    let packet = Packet {
                         time,
                         samples: samples.to_vec(),
                         discontinuity,
-                    })
-                    .map_err(|error| {
-                        queued.release(n);
-                        match error {
-                            mpsc::TrySendError::Full(_) => overload(),
-                            mpsc::TrySendError::Disconnected(_) => {
-                                io::Error::new(io::ErrorKind::Interrupted, "Phiên chép đã đóng.")
-                            }
-                        }
-                    })?;
-                    recording.packet(time, samples);
-                    let _ = wake.try_send(());
+                        withheld: false,
+                    };
+                    if let Some(gate) = gate {
+                        gate.pending.push_back(packet);
+                        gate.release(live_capture::now()?, false, |packet| {
+                            enqueue(recording, packet)
+                        })
+                    } else {
+                        enqueue(recording, packet)
+                    }
+                },
+                |(mut recording, gate)| {
+                    if let Some(mut gate) = gate {
+                        gate.release(live_capture::now()?, true, |packet| {
+                            enqueue(&mut recording, packet)
+                        })?;
+                    }
                     Ok(())
                 },
             );
@@ -163,6 +238,7 @@ struct Feed<'a> {
     prefix: &'static str,
     packets: u64,
     gaps: u64,
+    admitted: bool,
 }
 
 impl<'a> Feed<'a> {
@@ -179,6 +255,7 @@ impl<'a> Feed<'a> {
             inference: Duration::ZERO,
             packets: 0,
             gaps: 0,
+            admitted: false,
         }
     }
 
@@ -193,6 +270,13 @@ impl<'a> Feed<'a> {
             return Ok(());
         }
         self.packets += 1;
+        if packet.withheld {
+            if std::mem::take(&mut self.admitted) {
+                self.flush()?;
+            }
+            return self.silence(pad + (packet.samples.len() - trim) as u64);
+        }
+        self.admitted = true;
         self.silence(pad)?;
         self.mono.clear();
         self.mono.extend(
@@ -357,24 +441,40 @@ fn recognize(
     let result = thread::scope(|scope| {
         // Only a successfully started speaker can arm the writer or release the mic input.
         let (speaker_started, wait_for_speaker) = mpsc::sync_channel(1);
-        let speaker = Channel::start(scope, Some(id), stop, &speaker_queued, &wake, move || {
-            if stop.load(Relaxed) {
-                return Input::default();
-            }
-            let (speaker_input, mic_input) = recording::start(scope, recording, origin, tx);
-            let _ = speaker_started.send(mic_input);
-            speaker_input
-        });
+        let speaker = Channel::start(
+            scope,
+            Some(id),
+            stop,
+            &speaker_queued,
+            &wake,
+            None,
+            move || {
+                if stop.load(Relaxed) {
+                    return Input::default();
+                }
+                let (speaker_input, mic_input) = recording::start(scope, recording, origin, tx);
+                let _ = speaker_started.send(mic_input);
+                speaker_input
+            },
+        );
         let Ok(mic_input) = wait_for_speaker.recv() else {
             let result = speaker.join().result;
             let stopped = result.is_ok() && stop.load(Relaxed);
             return (result, stopped);
         };
         let mut microphone = mic_feed.as_ref().map(|_| {
-            Channel::start(scope, None, stop, &mic_queued, &wake, move || {
-                let _ = tx.send(Event::MicStarted);
-                mic_input
-            })
+            Channel::start(
+                scope,
+                None,
+                stop,
+                &mic_queued,
+                &wake,
+                Some(MicGate::start(&updates.mic_state)),
+                move || {
+                    let _ = tx.send(Event::MicStarted);
+                    mic_input
+                },
+            )
         });
         let mut live = Live {
             updates,

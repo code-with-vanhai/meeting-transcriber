@@ -4,6 +4,7 @@ mod devices;
 mod notify;
 mod sessions;
 mod stream;
+pub(super) mod teams;
 
 use std::{
     io,
@@ -51,8 +52,9 @@ pub(super) fn capture<T>(
     stop: &AtomicBool,
     on_started: impl FnOnce() -> T,
     on_packet: impl FnMut(&mut T, u64, &[i16], bool) -> io::Result<()>,
+    on_end: impl FnOnce(T) -> io::Result<()>,
 ) -> io::Result<()> {
-    stream::capture(id, stop, on_started, on_packet)
+    stream::capture(id, stop, on_started, on_packet, on_end)
 }
 
 /// QueryPerformanceCounter on the 100 ns timeline of capture timestamps.

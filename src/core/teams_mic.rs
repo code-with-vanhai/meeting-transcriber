@@ -1,0 +1,277 @@
+//! Read-only Teams mic policy, independent of the Windows providers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Label {
+    Live,
+    Muted,
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Source {
+    Button,
+    Tray,
+}
+
+// Tray presence can also come from the apps-using-your-microphone list.
+const LABELS: [[&str; 2]; 2] = [
+    ["unmute mic", "mute mic"],
+    [
+        "microphone muted: microsoft teams",
+        "microphone unmuted: microsoft teams",
+    ],
+];
+
+pub(crate) fn parse(source: Source, name: &str) -> Option<Label> {
+    let name = name.to_ascii_lowercase();
+    let [muted, live] = LABELS[source as usize];
+    let (is_muted, is_live) = match source {
+        Source::Button => (name.contains(muted), name.contains(live)),
+        Source::Tray => (name.starts_with(muted), name.starts_with(live)),
+    };
+    if is_muted {
+        Some(Label::Muted)
+    } else if is_live {
+        Some(Label::Live)
+    } else if matches!(source, Source::Button)
+        || (name.contains("microsoft teams") && name.trim() != "microsoft teams")
+    {
+        Some(Label::Unknown)
+    } else {
+        None
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Signal {
+    pub failed: bool,
+    label: Option<Label>,
+}
+
+impl Signal {
+    pub fn present(self) -> bool {
+        self.label.is_some()
+    }
+
+    pub fn add(&mut self, label: Label) {
+        self.label = Some(match (self.label, label) {
+            (Some(Label::Muted), _) | (_, Label::Muted) => Label::Muted,
+            (Some(Label::Unknown), _) | (_, Label::Unknown) => Label::Unknown,
+            _ => Label::Live,
+        });
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum State {
+    #[default]
+    Unknown,
+    Muted,
+    Live,
+    Outside,
+}
+
+impl State {
+    pub fn from_status(status: u8) -> Self {
+        match status {
+            x if x == Self::Muted as u8 => Self::Muted,
+            x if x == Self::Live as u8 => Self::Live,
+            x if x == Self::Outside as u8 => Self::Outside,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Call {
+    seen: bool,
+}
+
+impl Call {
+    pub fn observe(&mut self) {
+        self.seen = true;
+    }
+
+    pub fn sample(&mut self, running: bool, mut a: Signal, b: Signal, c: Option<bool>) -> State {
+        if a.present() || b.present() || c == Some(true) {
+            self.observe();
+        }
+        if let Some(label) = b.label {
+            a.add(label);
+        }
+        match a.label {
+            Some(Label::Muted) => State::Muted,
+            Some(Label::Live) => State::Live,
+            None if !self.seen && (!running || (!a.failed && !b.failed && c == Some(false))) => {
+                State::Outside
+            }
+            _ => State::Unknown,
+        }
+    }
+}
+
+// The maximum time we will hold audio waiting for the second reading, and the
+// maximum span of a usable bracket, both on the WASAPI 100 ns clock.
+pub(crate) const LIMIT: u64 = 4_500_000;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Reading {
+    pub start: u64,
+    pub end: u64,
+    pub state: State,
+}
+
+pub(crate) fn bracket(
+    readings: impl DoubleEndedIterator<Item = Reading>,
+    start: u64,
+    end: u64,
+    now: u64,
+) -> Option<bool> {
+    // The last complete read before the packet and the first read starting
+    // after it must agree; any intervening contrary read invalidates the pair.
+    let mut readings = readings.rev();
+    let mut after = None;
+    let mut state = None;
+    let mut consistent = true;
+    for read in &mut readings {
+        if read.start >= end {
+            after = Some(read);
+            state = Some(read.state);
+            consistent = true;
+        } else if let Some(after) = after {
+            consistent &= state == Some(read.state);
+            if read.end <= start {
+                return Some(
+                    consistent
+                        && matches!(read.state, State::Live | State::Outside)
+                        && after.end.saturating_sub(read.start) <= LIMIT,
+                );
+            }
+        }
+    }
+    if after.is_some() || now.saturating_sub(end) >= LIMIT {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signal(labels: &[Label]) -> Signal {
+        let mut signal = Signal::default();
+        for &label in labels {
+            signal.add(label);
+        }
+        signal
+    }
+
+    #[test]
+    fn parses_english_without_treating_unmute_as_live() {
+        assert_eq!(
+            parse(Source::Button, "Unmute mic (Ctrl+Shift+M)"),
+            Some(Label::Muted)
+        );
+        assert_eq!(parse(Source::Button, "Mute mic"), Some(Label::Live));
+        assert_eq!(parse(Source::Button, "Other label"), Some(Label::Unknown));
+        assert_eq!(
+            parse(Source::Tray, "Microphone Unmuted: Microsoft Teams"),
+            Some(Label::Live)
+        );
+        assert_eq!(
+            parse(Source::Tray, "Microphone Muted: Microsoft Teams"),
+            Some(Label::Muted)
+        );
+        assert_eq!(
+            parse(Source::Tray, "Apps using your microphone\nMicrosoft Teams"),
+            Some(Label::Unknown)
+        );
+        assert_eq!(parse(Source::Tray, "Microphone in use: Zalo"), None);
+    }
+
+    #[test]
+    fn replays_native_join_share_disagreement_and_leave() {
+        use Label::{Live, Muted};
+        use State::{Outside, Unknown};
+        let mut call = Call::default();
+        for (a, b, c, expected) in [
+            (&[][..], &[][..], false, Outside),
+            (&[], &[], true, Unknown), // C active before A/B
+            (&[], &[Muted], true, State::Muted),
+            (&[Live], &[Live], true, State::Live),
+            (&[Live, Muted], &[Muted], true, State::Muted),
+            (&[Muted, Live], &[Live], true, State::Muted),
+            (&[], &[Muted], true, State::Muted), // share gap in A
+            (&[], &[], true, Unknown),
+            (&[Muted], &[Muted], false, State::Muted),
+            (&[], &[], false, Unknown), // left while muted
+            (&[Live], &[Live], true, State::Live),
+        ] {
+            assert_eq!(call.sample(true, signal(a), signal(b), Some(c)), expected);
+        }
+        assert_eq!(
+            call.sample(false, signal(&[]), signal(&[]), Some(false)),
+            Unknown
+        );
+    }
+
+    #[test]
+    fn failures_cannot_prove_no_call() {
+        assert_eq!(State::from_status(State::Muted as u8), State::Muted);
+        let mut call = Call::default();
+        let error = Signal {
+            failed: true,
+            ..Signal::default()
+        };
+        let none = Signal::default();
+        assert_eq!(call.sample(true, error, error, None), State::Unknown);
+        assert_eq!(call.sample(true, none, error, Some(false)), State::Unknown);
+        assert_eq!(call.sample(true, none, none, Some(false)), State::Outside);
+        assert_eq!(call.sample(false, error, error, None), State::Outside);
+        assert_eq!(call.sample(true, none, none, Some(true)), State::Unknown);
+    }
+
+    #[test]
+    fn brackets_entire_packet_and_rejects_unresolved_or_mixed_intervals() {
+        let live = |start| Reading {
+            start,
+            end: start + 10,
+            state: State::Live,
+        };
+        let muted = Reading {
+            state: State::Muted,
+            ..live(40)
+        };
+        let outside = Reading {
+            state: State::Outside,
+            ..live(0)
+        };
+        assert_eq!(
+            bracket([live(0), live(20), live(40)].into_iter(), 15, 35, 50),
+            Some(true)
+        );
+        assert_eq!(
+            bracket([live(0), live(20), muted, live(60)].into_iter(), 15, 55, 70),
+            Some(false)
+        );
+        assert_eq!(
+            bracket([live(0), live(20)].into_iter(), 5, 15, 30),
+            Some(false)
+        );
+        assert_eq!(
+            bracket([outside, live(20)].into_iter(), 15, 19, 30),
+            Some(false)
+        );
+        assert_eq!(bracket([live(0)].into_iter(), 15, 19, 30), None);
+        assert_eq!(
+            bracket([live(0)].into_iter(), 15, 19, 19 + LIMIT),
+            Some(false)
+        );
+        assert_eq!(
+            bracket([live(0), live(LIMIT)].into_iter(), 15, 19, LIMIT + 10),
+            Some(false)
+        );
+    }
+}

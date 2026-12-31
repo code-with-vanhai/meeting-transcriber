@@ -342,7 +342,9 @@ impl Ui {
 
     fn live_card(&self) {
         let Some(job) = &self.job else { return };
-        let Mode::Live { .. } = &job.mode else { return };
+        let Mode::Live { updates } = &job.mode else {
+            return;
+        };
         let elapsed = self.live_elapsed_ms().unwrap_or(0);
         let action = if self.live.recording {
             "Đang ghi"
@@ -370,10 +372,14 @@ impl Ui {
         } else if !self.record_on {
             "Không lưu bản ghi âm."
         } else if self.live.mic_active {
-            if self.live.recording {
-                "Đang lưu bản ghi âm, gồm micro của bạn."
-            } else {
-                "Đang chép cả micro của bạn."
+            use crate::core::teams_mic::State;
+            match State::from_status(updates.mic_state.load(Ordering::Relaxed)) {
+                State::Muted => "Micro Teams đang tắt; không ghi giọng của bạn.",
+                State::Unknown => "Không đọc được trạng thái micro Teams; không ghi giọng của bạn.",
+                State::Live | State::Outside if self.live.recording => {
+                    "Đang lưu bản ghi âm, gồm micro của bạn."
+                }
+                State::Live | State::Outside => "Đang chép cả micro của bạn.",
             }
         } else if self.live.recording {
             "Đang ghi âm thanh máy tính."

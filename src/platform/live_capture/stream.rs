@@ -45,6 +45,7 @@ pub(super) fn capture<T>(
     stop: &AtomicBool,
     on_started: impl FnOnce() -> T,
     mut on_packet: impl FnMut(&mut T, u64, &[i16], bool) -> io::Result<()>,
+    on_end: impl FnOnce(T) -> io::Result<()>,
 ) -> io::Result<()> {
     let _apartment = Apartment::enter()?;
     let enumerator = super::enumerator().map_err(io::Error::other)?;
@@ -128,7 +129,7 @@ pub(super) fn capture<T>(
     );
     // SAFETY: Start succeeded and no capture buffer remains checked out.
     let stopped = unsafe { client.Stop() }.map_err(stream_error);
-    outcome.and(stopped)
+    outcome.and(stopped).and(on_end(state))
 }
 
 fn default_id(enumerator: &IMMDeviceEnumerator, role: ERole) -> Option<String> {
