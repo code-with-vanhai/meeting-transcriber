@@ -21,6 +21,7 @@ pub(super) struct Live {
     mic_warning: Option<String>,
     mic_name: Option<String>,
     clock_mic_state: u8,
+    pub(super) run_hint: String,
     recording_gap: bool,
     pub(super) model_missing: bool,
 }
@@ -341,7 +342,7 @@ impl Ui {
         self.live_card();
     }
 
-    fn live_card(&self) {
+    fn live_card(&mut self) {
         let Some(job) = &self.job else { return };
         let Mode::Live { updates } = &job.mode else {
             return;
@@ -367,15 +368,12 @@ impl Ui {
         let state = State::from_status(updates.mic_state.load(Ordering::Relaxed));
         let mic_open = self.live.mic_name.is_some();
         let allowed = mic_open && matches!(state, State::Live | State::Outside);
-        let withheld = if self.record_on && self.live.mic_warning.is_none() {
-            match state {
-                State::Muted => Some("Micro Teams đang tắt; không ghi giọng của bạn."),
-                State::Ended => Some("Đã rời cuộc gọi Teams; không ghi giọng của bạn."),
-                State::Unknown if self.live.anchor.is_some() => {
-                    Some("Không đọc được trạng thái micro Teams; không ghi giọng của bạn.")
-                }
-                _ => None,
-            }
+        let withheld = if self.record_on {
+            crate::core::recording_status::mic_withheld_hint(
+                state,
+                self.live.anchor.is_some(),
+                self.live.mic_warning.is_some(),
+            )
         } else {
             None
         };
@@ -411,19 +409,24 @@ impl Ui {
         } else {
             "Đang chép âm thanh máy tính."
         };
-        if stopping {
-            set(self.run_hint, hint);
-        } else {
-            let mut display = hint.to_owned();
-            if let Some(withheld) = withheld.filter(|_| error) {
-                display.push('\n');
-                display.push_str(withheld);
-            }
-            if let Some(name) = &self.live.mic_name {
-                display.push_str("\nMicro: ");
-                display.push_str(name);
-            }
-            set(self.run_hint, &display);
+        let name = self.live.mic_name.as_deref().filter(|_| !stopping);
+        let reason = withheld.filter(|_| error && !stopping);
+        let parts = [
+            hint,
+            if reason.is_some() { "\n" } else { "" },
+            reason.unwrap_or_default(),
+            if name.is_some() { "\nMicro: " } else { "" },
+            name.unwrap_or_default(),
+        ];
+        let mut remaining = Some(self.live.run_hint.as_str());
+        for part in parts {
+            remaining = remaining.and_then(|text| text.strip_prefix(part));
+        }
+        let hint_changed = remaining != Some("");
+        if hint_changed {
+            self.live.run_hint.clear();
+            self.live.run_hint.extend(parts);
+            set(self.run_hint, &self.live.run_hint);
         }
         COLORS.with(|c| {
             c.borrow_mut().insert(
@@ -441,6 +444,9 @@ impl Ui {
         // SAFETY: the status dot belongs to the live UI thread.
         unsafe {
             let _ = InvalidateRect(Some(self.run_dot), None, true);
+        }
+        if hint_changed {
+            self.layout(false);
         }
     }
 

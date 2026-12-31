@@ -83,9 +83,15 @@ impl Ui {
                 w!(""),
                 WINDOW_STYLE(windows::Win32::System::SystemServices::SS_ENDELLIPSIS.0),
             )?,
-            run_hint: label(w!(""), plain)?,
+            run_hint: label(
+                w!(""),
+                WINDOW_STYLE(windows::Win32::System::SystemServices::SS_NOPREFIX.0),
+            )?,
             progress: child(PROGRESS_CLASSW, w!(""), plain, none, 0)?,
-            status: label(w!(""), plain)?,
+            status: label(
+                w!(""),
+                WINDOW_STYLE(windows::Win32::System::SystemServices::SS_NOPREFIX.0),
+            )?,
             details: button(w!("Chi tiết"), DETAILS)?,
             aux1: button(w!(""), AUX1)?,
             aux2: button(w!(""), AUX2)?,

@@ -1,8 +1,39 @@
 use super::*;
-use windows::Win32::Graphics::Gdi::{GetDC, GetTextMetricsW, ReleaseDC, SelectObject, TEXTMETRICW};
+use windows::Win32::Graphics::Gdi::{
+    GetDC, GetTextMetricsW, ReleaseDC, SelectObject, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK,
+    TEXTMETRICW,
+};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
 impl Ui {
+    fn wrapped_height(&self, text: &str, width: i32, line: i32) -> i32 {
+        if text.is_empty() {
+            return line;
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut rect = RECT {
+            right: width.max(1),
+            ..Default::default()
+        };
+        // SAFETY: The window is live on this UI thread; font and DC live through the measurement.
+        unsafe {
+            let dc = GetDC(Some(self.window));
+            if dc.0.is_null() {
+                return line;
+            }
+            let old = SelectObject(dc, self.font.into());
+            chat_view::draw_text(
+                dc,
+                &wide,
+                &mut rect,
+                DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+            );
+            SelectObject(dc, old);
+            ReleaseDC(Some(self.window), dc);
+        }
+        rect.bottom.max(line)
+    }
+
     fn layout_chat(&self, dpi: u32, old_font: Option<HFONT>) {
         chat_view::layout(self.edit, self.font, dpi as i32);
         if let Some(old_font) = old_font.filter(|font| !font.0.is_null()) {
@@ -121,7 +152,8 @@ impl Ui {
                 let label_top = y + dip(3);
                 let label_height = text_line + dip(3);
                 let hint_top = label_top + label_height + dip(2);
-                let hint_height = if self.record_on { 3 } else { 2 } * text_line;
+                let hint_height =
+                    self.wrapped_height(&self.live.run_hint, width - dip(16), text_line);
                 let height = (hint_top - y + hint_height + dip(4)).max(dip(50));
                 status_card = Some(RECT {
                     left: margin,
@@ -178,21 +210,22 @@ impl Ui {
             let bar_top = (rect.bottom - bar_height).max(0);
             if banner {
                 let progress_status = !live && running && self.banner.kind == Kind::Neutral;
-                let available = (bar_top - dip(20) - dip(120) - y).max(0);
                 let show_detail_inline = detail && !progress_status;
-                let actions_height = if actions > 0 { row + gap } else { 0 };
-                let paragraph = if progress_status {
-                    line
-                } else if self.banner.kind == Kind::Success {
-                    3 * line.max(self.run_line_height)
-                } else {
-                    (available - actions_height - gap).clamp(2 * line, 3 * line)
-                };
                 let detail_width = (dip(76) * self.text_scale / 100).min(width / 3);
                 let text_width = if show_detail_inline {
                     width - detail_width - gap
                 } else {
                     width
+                };
+                let inset = if progress_status { 0 } else { dip(10) };
+                let paragraph = if progress_status {
+                    line
+                } else {
+                    self.wrapped_height(
+                        &self.banner.text,
+                        text_width - 2 * inset,
+                        line.max(self.run_line_height),
+                    )
                 };
                 if !progress_status {
                     y += dip(6);
@@ -207,7 +240,6 @@ impl Ui {
                     ));
                     y += dip(6);
                 }
-                let inset = if progress_status { 0 } else { dip(10) };
                 place(self.status, inset, y, text_width - 2 * inset, paragraph);
                 if show_detail_inline {
                     place(
@@ -236,6 +268,10 @@ impl Ui {
             }
             let header = y + dip(8);
             let list_bottom = bar_top;
+            MIN_TRACK.set((
+                minimum_width,
+                minimum_height.max(header + bar_height + dip(120)),
+            ));
             let _ = MoveWindow(
                 self.edit,
                 0,

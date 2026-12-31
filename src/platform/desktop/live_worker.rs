@@ -19,7 +19,7 @@ use crate::{
         live_delivery::{capture_result, drain_tail, preserve_tail, stop_microphone, Update},
         live_time::{AudioBudget, Timeline, MIC_SILENCE_GUARD, SILENCE_GUARD, TICKS_PER_SAMPLE},
         recording::{Input, Request},
-        teams_mic::{admit_timestamp, bracket, State, LIMIT},
+        teams_mic::{admit_timestamp, bracket, MicRetry, State, LIMIT},
         Cue,
     },
     platform::{
@@ -129,38 +129,40 @@ fn capture_mic(
     tx: &SyncSender<Event>,
     mut emit: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut device_open = false;
-    let mut failed_at = None;
-    let mut warned = false;
+    let started = Instant::now();
+    let mut retry = MicRetry::default();
     while !stop.load(Relaxed) {
         let now = live_capture::now()?;
         let generation = gate.snapshot.generation;
         gate.release(now, generation, false, &mut emit)?;
         let generation = gate.snapshot.generation;
-        let route = gate.snapshot.route.clone().filter(|_| {
-            gate.snapshot
-                .readings
-                .back()
-                .is_some_and(|read| now.saturating_sub(read.end) < LIMIT)
+        let route = gate.snapshot.route.as_ref().filter(|_| {
+            gate.snapshot.readings.back().is_some_and(|read| {
+                read.state != State::NoDevice && now.saturating_sub(read.end) < LIMIT
+            })
         });
-        let Some(route) = route else {
+        let ready = retry.ready(generation, started.elapsed());
+        let Some(route) = route.filter(|_| ready).cloned() else {
             thread::sleep(TICK);
             continue;
         };
+        let mut name = None;
+        let mut delivered = false;
+        let mut pipeline_error = None;
         let result = live_capture::capture(Source::Mic(&route), stop, |event| {
             match event {
-                CaptureEvent::Started(name) => {
-                    let _ = tx.send(Event::MicDevice(name));
-                    device_open = true;
-                    warned = false;
-                }
+                CaptureEvent::Started(device) => name = device,
                 CaptureEvent::Packet {
                     time,
                     samples,
                     lost,
                     timestamp_error,
                 } => {
-                    failed_at = None;
+                    retry.delivered();
+                    delivered = true;
+                    if let Some(name) = name.take() {
+                        let _ = tx.send(Event::MicDevice(Some(name)));
+                    }
                     gate.pending.push_back(Packet {
                         time,
                         samples: samples.to_vec(),
@@ -171,45 +173,43 @@ fn capture_mic(
                 }
                 CaptureEvent::Tick => {}
             }
-            Ok(!gate.release(live_capture::now()?, generation, false, &mut emit)?)
+            // A QPC or queue failure belongs to our pipeline, not the device.
+            // Do not treat it as a recoverable endpoint error.
+            match live_capture::now()
+                .and_then(|now| gate.release(now, generation, false, &mut emit))
+            {
+                Ok(changed) => Ok(!changed),
+                Err(error) => {
+                    pipeline_error = Some(error);
+                    Ok(false)
+                }
+            }
         });
+        if let Some(error) = pipeline_error {
+            return Err(error);
+        }
         let now = live_capture::now()?;
         let switched = gate.release(now, generation, true, &mut emit)?;
         if stop.load(Relaxed) {
-            return result;
+            break;
         }
-        if std::mem::take(&mut device_open) {
+        if delivered {
             let _ = tx.send(Event::MicDevice(None));
+            // Finalize speech before moving to another stream, even if it starts with no packets.
+            emit(Packet {
+                time: now,
+                samples: Vec::new(),
+                discontinuity: false,
+                withheld: true,
+                timestamp_error: false,
+            })?;
         }
-        // Finalize admitted speech before opening the new stream, even if it never delivers a packet.
-        emit(Packet {
-            time: now,
-            samples: Vec::new(),
-            discontinuity: false,
-            withheld: true,
-            timestamp_error: false,
-        })?;
-        if switched {
-            failed_at = None;
-        }
-        match result {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotConnected | io::ErrorKind::NotFound
-                ) =>
-            {
-                if !switched {
-                    let since = failed_at.get_or_insert_with(Instant::now);
-                    // Report sustained loss, but keep watching for a new endpoint.
-                    if !warned && since.elapsed() >= Duration::from_millis(400) {
-                        report_mic_loss(tx, &error);
-                        warned = true;
-                    }
-                    thread::sleep(TICK);
+        if !switched {
+            if let Err(error) = result {
+                if retry.failed(started.elapsed()) {
+                    report_mic_loss(tx, &error);
                 }
             }
-            result => result?,
         }
     }
     Ok(())

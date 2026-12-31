@@ -323,7 +323,8 @@ impl Ui {
 
     pub(super) fn apply_banner(&mut self, banner: Banner) {
         let visible = self.banner_visible();
-        let relayout = self.banner.kind != banner.kind
+        let relayout = self.banner.text != banner.text
+            || self.banner.kind != banner.kind
             || self.banner.detail.is_some() != banner.detail.is_some()
             || self.banner.actions.map(|a| a.map(|x| x.0 as u8))
                 != banner.actions.map(|a| a.map(|x| x.0 as u8));

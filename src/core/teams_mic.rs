@@ -1,5 +1,5 @@
 //! Read-only Teams mic policy, independent of the Windows providers.
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Label {
@@ -80,6 +80,7 @@ pub(crate) enum State {
     Live,
     Outside,
     Ended,
+    NoDevice,
 }
 
 impl State {
@@ -89,6 +90,7 @@ impl State {
             x if x == Self::Live as u8 => Self::Live,
             x if x == Self::Outside as u8 => Self::Outside,
             x if x == Self::Ended as u8 => Self::Ended,
+            x if x == Self::NoDevice as u8 => Self::NoDevice,
             _ => Self::Unknown,
         }
     }
@@ -156,7 +158,7 @@ impl Endpoints {
         let route = match state {
             State::Outside => {
                 let Some(id) = default else {
-                    return State::Unknown;
+                    return State::NoDevice;
                 };
                 self.active.clear();
                 Some(Cow::Owned(id))
@@ -167,7 +169,11 @@ impl Endpoints {
             }
             _ => {
                 let Some(observed) = teams.filter(|ids| !ids.is_empty()) else {
-                    return State::Unknown;
+                    return if state == State::Muted {
+                        State::Muted
+                    } else {
+                        State::Unknown
+                    };
                 };
                 Self::choose(&mut self.active, observed, self.route.as_deref()).map(Cow::Borrowed)
             }
@@ -191,6 +197,37 @@ impl Endpoints {
             .and_then(|id| active.iter().find(|active| *active == id))
             .or_else(|| active.last())
             .map(String::as_str)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MicRetry {
+    generation: u64,
+    failures: usize,
+    next: Duration,
+}
+
+impl MicRetry {
+    pub fn ready(&mut self, generation: u64, now: Duration) -> bool {
+        if self.generation != generation {
+            self.generation = generation;
+            self.delivered();
+        }
+        now >= self.next
+    }
+
+    pub fn delivered(&mut self) {
+        self.failures = 0;
+        self.next = Duration::ZERO;
+    }
+
+    /// Returns true only for the first failure of this loss episode.
+    pub fn failed(&mut self, now: Duration) -> bool {
+        const BACKOFF_MS: [u64; 5] = [100, 200, 400, 800, 1000];
+        self.next = now + Duration::from_millis(BACKOFF_MS[self.failures]);
+        let first = self.failures == 0;
+        self.failures = (self.failures + 1).min(BACKOFF_MS.len() - 1);
+        first
     }
 }
 
@@ -364,10 +401,10 @@ mod tests {
 
     #[test]
     fn endpoint_decision_matrix() {
-        use State::{Ended, Live, Muted, Outside, Unknown};
+        use State::{Ended, Live, Muted, NoDevice, Outside, Unknown};
         // Each result is (route, published state), in observation order:
         // complete same, complete different, complete empty, incomplete.
-        let keep = [(Some("jack"), Unknown); 4];
+        let keep = [(Some("jack"), NoDevice); 4];
         let closed = [(None, Ended); 4];
         let inputs = [
             Some(vec!["jack".to_owned()]),
@@ -382,7 +419,7 @@ mod tests {
                 [(Some("default"), Outside); 4],
                 [(Some("default"), Outside); 4],
             ),
-            (Outside, None, keep, [(None, Unknown); 4]),
+            (Outside, None, keep, [(None, NoDevice); 4]),
             (Ended, None, closed, closed),
             (
                 Live,
@@ -406,14 +443,14 @@ mod tests {
                 [
                     (Some("jack"), Muted),
                     (Some("array"), Muted),
-                    (Some("jack"), Unknown),
-                    (Some("jack"), Unknown),
+                    (Some("jack"), Muted),
+                    (Some("jack"), Muted),
                 ],
                 [
                     (Some("jack"), Muted),
                     (Some("array"), Muted),
-                    (None, Unknown),
-                    (None, Unknown),
+                    (None, Muted),
+                    (None, Muted),
                 ],
             ),
             (
@@ -513,9 +550,35 @@ mod tests {
     }
 
     #[test]
+    fn mic_retry_caps_the_reopen_rate_and_reports_each_loss_once() {
+        let mut retry = MicRetry::default();
+        let mut now = Duration::ZERO;
+        let ms = Duration::from_millis;
+        for (attempt, delay) in [100, 200, 400, 800, 1000, 1000].into_iter().enumerate() {
+            assert!(retry.ready(1, now));
+            assert_eq!(retry.failed(now), attempt == 0);
+            assert!(!retry.ready(1, now + ms(delay - 1)));
+            now += ms(delay);
+        }
+        assert!(!retry.failed(now));
+        assert!(retry.ready(2, now)); // changed device, no wait for the dead one
+        assert!(retry.failed(now));
+        retry.delivered(); // only a packet, never Started alone, ends the episode
+        assert!(retry.ready(2, now));
+        assert!(retry.failed(now));
+        assert!(retry.ready(2, now + ms(100)));
+    }
+
+    #[test]
     fn invalid_timestamp_is_never_admitted_during_or_after_a_call() {
         assert!(admit_timestamp(State::Outside, true));
-        for state in [State::Live, State::Muted, State::Unknown, State::Ended] {
+        for state in [
+            State::Live,
+            State::Muted,
+            State::Unknown,
+            State::Ended,
+            State::NoDevice,
+        ] {
             assert!(!admit_timestamp(state, true));
         }
         assert!(admit_timestamp(State::Live, false));
