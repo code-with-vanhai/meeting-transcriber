@@ -300,7 +300,7 @@ impl Ui {
     fn chat_fixture(&mut self, typical: bool) {
         self.set_tab(Tab::Live);
         self.chat_tab = Tab::Live;
-        let count = if typical { 600 } else { 5_000 };
+        let count = 5_000;
         let phrases = [
             "Tôi đã kiểm tra số liệu. Mình có thể gửi bản cập nhật trước trưa.",
             "Cần xác nhận lại hai mục trong tài liệu.",

@@ -91,6 +91,7 @@ struct View {
     wheel: i32,
     empty: (&'static str, &'static str),
     buffer: Buffer,
+    pending: Option<usize>,
     #[cfg(debug_assertions)]
     resize_log: Option<std::fs::File>,
 }
@@ -177,7 +178,7 @@ impl View {
 
     fn push(&mut self, dc: HDC, source: Source, start: u64, text: &str, cue: Option<usize>) {
         let text: Vec<_> = text.encode_utf16().collect();
-        let height = if source == Source::Event {
+        let height = if source == Source::Event || cue.is_some() {
             self.line_height
         } else {
             measure(dc, &text, self.text_width(), self.font, self.italic).max(self.line_height)
@@ -214,6 +215,10 @@ impl View {
             });
         }
         self.last_height();
+        if cue.is_some() {
+            let row = self.runs.len() - 1;
+            self.pending = Some(self.pending.map_or(row, |old| old.min(row)));
+        }
     }
 
     fn selected(&self) -> Option<Range<usize>> {
@@ -347,6 +352,7 @@ pub(super) fn reset(hwnd: HWND) {
         v.runs.clear();
         v.ends.clear();
         v.committed = 0;
+        v.pending = None;
         v.focus = None;
         v.selection = None;
         v.y = 0;
@@ -434,6 +440,9 @@ pub(super) fn update(
             v.selection = v.runs.len().checked_sub(1).map(|n| (a.min(n), b.min(n)));
         }
         v.restore(anchor);
+        if v.pending.is_some() {
+            SetTimer(Some(hwnd), 2, 15, None);
+        }
         redraw(hwnd);
     }
 }
@@ -446,9 +455,6 @@ pub(super) fn layout(hwnd: HWND, font: HFONT, dpi: i32) {
         let v = &mut *state(hwnd);
         let anchor = v.anchor();
         let measure_all = (v.width, v.dpi, v.font) != (rect.right, dpi, font);
-        #[cfg(debug_assertions)]
-        let started =
-            (measure_all && v.resize_log.is_some()).then(|| (v.width, std::time::Instant::now()));
         v.width = rect.right;
         v.height = rect.bottom;
         v.dpi = dpi;
@@ -478,38 +484,73 @@ pub(super) fn layout(hwnd: HWND, font: HFONT, dpi: i32) {
                 lf.lfWeight = 600;
                 v.bold = CreateFontIndirectW(&lf);
             }
-            let width = v.text_width();
-            let label = v.line_height + v.d(17);
-            let gap = v.d(4);
-            let tail = v.d(12);
-            let mut end = 0;
-            for (run, bottom) in v.runs.iter_mut().zip(&mut v.ends) {
-                if run.source == Source::Event {
-                    run.height = label;
-                } else {
-                    run.height = label;
-                    for line in &mut run.lines {
-                        line.height =
-                            measure(dc, &line.text, width, font, v.italic).max(v.line_height);
-                        run.height += line.height;
-                    }
-                    run.height += gap * (run.lines.len() as i32 - 1);
-                }
-                end += run.height + tail;
-                *bottom = end;
-            }
             ReleaseDC(Some(hwnd), dc);
+            if !v.runs.is_empty() {
+                v.pending = Some(0);
+                SetTimer(Some(hwnd), 2, 15, None);
+            }
+        }
+        v.restore(anchor);
+        redraw(hwnd);
+    }
+}
+
+unsafe fn reflow_slice(hwnd: HWND) {
+    // SAFETY: the child owns its state and the DC is released within this handler.
+    unsafe {
+        let v = &mut *state(hwnd);
+        let Some(first) = v.pending.filter(|&i| i < v.runs.len()) else {
+            v.pending = None;
+            let _ = KillTimer(Some(hwnd), 2);
+            return;
+        };
+        let start = std::time::Instant::now();
+        let anchor = v.anchor();
+        let dc = GetDC(Some(hwnd));
+        let width = v.text_width();
+        let label = v.line_height + v.d(17);
+        let gap = v.d(4);
+        let tail = v.d(12);
+        let mut next = first;
+        // Leave the message pump available for input and capture delivery.
+        for run in v.runs[first..].iter_mut().take(32) {
+            run.height = label;
+            if run.source != Source::Event {
+                for line in &mut run.lines {
+                    line.height =
+                        measure(dc, &line.text, width, v.font, v.italic).max(v.line_height);
+                    run.height += line.height;
+                }
+                run.height += gap * (run.lines.len() as i32 - 1);
+            }
+            next += 1;
+            if start.elapsed() >= std::time::Duration::from_millis(8) {
+                break;
+            }
+        }
+        ReleaseDC(Some(hwnd), dc);
+        let mut end = chat::top(&v.ends, first);
+        for (run, bottom) in v.runs[first..].iter().zip(&mut v.ends[first..]) {
+            end += run.height + tail;
+            *bottom = end;
+        }
+        v.pending = (next < v.runs.len()).then_some(next);
+        if v.pending.is_none() {
+            let _ = KillTimer(Some(hwnd), 2);
         }
         v.restore(anchor);
         #[cfg(debug_assertions)]
-        if let Some(((from, start), log)) = started.zip(v.resize_log.as_mut()) {
+        if let Some(log) = v.resize_log.as_mut() {
             use std::io::Write;
-            let count = v.committed;
-            let width = v.width;
-            let micros = start.elapsed().as_micros();
             let _ = writeln!(
                 log,
-                "cues={count} dpi={dpi} width_before={from} width_after={width} reflow_us={micros}"
+                "cues={} dpi={} width={} runs={} reflow_us={} remaining={}",
+                v.committed,
+                v.dpi,
+                v.width,
+                next - first,
+                start.elapsed().as_micros(),
+                v.runs.len() - next
             );
         }
         redraw(hwnd);
@@ -850,6 +891,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_GETDLGCODE => return LRESULT(DLGC_WANTARROWS as isize),
             WM_PAINT => paint(hwnd),
+            WM_TIMER if wp.0 == 2 => {
+                if !SIZING.get() {
+                    reflow_slice(hwnd);
+                }
+            }
             WM_SETFOCUS | WM_KILLFOCUS => {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
