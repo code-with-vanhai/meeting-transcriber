@@ -1,6 +1,6 @@
 # Meeting Transcriber
 
-Local Vietnamese or English transcription to TXT and SubRip. The Windows desktop app transcribes WAV/MP4 files or the sound playing on a selected Windows output device. It does not connect to Teams, detect language, or identify speakers. Live audio is never written to disk unless **Lưu bản ghi âm** is checked at Start.
+Local Vietnamese or English transcription to TXT and SubRip. The Windows desktop app transcribes WAV/MP4 files or the sound playing on a selected Windows output device. It does not join Teams meetings, detect language, or identify speakers; when recording, it reads the local Teams desktop microphone state. Live audio is never written to disk unless **Lưu bản ghi âm** is checked at Start.
 
 ## Provision TinyASR models once
 
@@ -45,8 +45,8 @@ never downloads them.
   endpoint the app recommends it; otherwise it recommends the default output.
   You can override the recommendation before recording.
 - **Lưu bản ghi âm** is off by default and remembers your choice. Check it
-  before **Bắt đầu** to save the selected output and Windows default
-  communications microphone together under
+  before **Bắt đầu** to save the selected output and your microphone
+  together under
   `Documents\Meeting Transcriber\live-YYYYMMDD-HHMM.m4a`. There is one file
   on the transcript's timeline. With the box off, the microphone is not opened.
   Existing files are never overwritten; transcript export uses the same session
@@ -57,7 +57,12 @@ never downloads them.
   Closing or discarding the transcript does not delete saved audio. An
   audio-write error does not stop transcription.
 - With recording enabled, microphone speech is transcribed as **Tôi**.
-  It is captured until **Dừng**, even if you mute yourself in Teams.
+  In a Teams desktop call (English UI), the app uses the microphone Teams is
+  using and keeps your voice only while Teams shows it unmuted. If the state
+  cannot be confirmed, your voice is left out. A mute shorter than about 1.1
+  seconds may be missed. After you leave the call, the microphone stays closed
+  until the next call. Without a Teams call, the Windows default communications
+  microphone is captured until **Dừng**. Teams in a browser is not detected.
   A missing or disconnected mic is reported
   without stopping the selected output. Headphones reduce echo in the
   recording and duplicate speech in the transcript; there is no echo cancellation.
