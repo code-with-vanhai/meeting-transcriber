@@ -614,11 +614,9 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
                     + if pressed { 0 } else { (face & 0xf8f8f8) >> 3 }
             };
         }
-        FillRect(
-            dc,
-            &rect,
-            theme::brush(if id == END { Kind::Window } else { Kind::Face }),
-        );
+        if id != END {
+            FillRect(dc, &rect, theme::brush(Kind::Face));
+        }
         let radius = if tab {
             d(8)
         } else if id == RECORD {
@@ -626,7 +624,13 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
         } else {
             (rect.bottom - rect.top) / 2
         };
-        let inset = if focused { d(3) } else { 1 };
+        let inset = if focused {
+            d(3)
+        } else if id == END {
+            0
+        } else {
+            1
+        };
         let body = RECT {
             left: rect.left + inset,
             right: rect.right - inset,

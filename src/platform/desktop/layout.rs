@@ -142,10 +142,10 @@ impl Ui {
                 } else {
                     place(
                         self.language_label,
-                        0,
+                        dip(8),
                         y + row / 4,
-                        width - language - gap,
-                        line,
+                        width - language - gap - dip(8),
+                        dip(20).max(self.font_height + dip(8)),
                     );
                     place(self.language, width - language, y, language, 4 * row);
                     y += row;

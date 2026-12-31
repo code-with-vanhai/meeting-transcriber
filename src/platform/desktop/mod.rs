@@ -219,7 +219,7 @@ fn start() -> windows::core::Result<()> {
             return Err(windows::core::Error::from_thread());
         }
         ui.initial_tab();
-        #[cfg(debug_assertions)]
+        #[cfg(feature = "chat-fixture")]
         if let Some(kind) = std::env::var_os("MEETING_TRANSCRIBER_CHAT_FIXTURE") {
             if let Some(path) = std::env::var_os("MEETING_TRANSCRIBER_CHAT_RESIZE_LOG") {
                 if let Ok(file) = std::fs::OpenOptions::new()
@@ -296,7 +296,7 @@ impl Ui {
         }
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(feature = "chat-fixture")]
     fn chat_fixture(&mut self, typical: bool) {
         self.set_tab(Tab::Live);
         self.chat_tab = Tab::Live;

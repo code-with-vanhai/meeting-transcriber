@@ -92,7 +92,7 @@ struct View {
     empty: (&'static str, &'static str),
     buffer: Buffer,
     pending: Option<usize>,
-    #[cfg(debug_assertions)]
+    #[cfg(feature = "chat-fixture")]
     resize_log: Option<std::fs::File>,
 }
 
@@ -176,9 +176,17 @@ impl View {
         }
     }
 
-    fn push(&mut self, dc: HDC, source: Source, start: u64, text: &str, cue: Option<usize>) {
+    fn push(
+        &mut self,
+        dc: HDC,
+        source: Source,
+        start: u64,
+        text: &str,
+        cue: Option<usize>,
+        defer: bool,
+    ) {
         let text: Vec<_> = text.encode_utf16().collect();
-        let height = if source == Source::Event || cue.is_some() {
+        let height = if source == Source::Event || defer {
             self.line_height
         } else {
             measure(dc, &text, self.text_width(), self.font, self.italic).max(self.line_height)
@@ -215,7 +223,7 @@ impl View {
             });
         }
         self.last_height();
-        if cue.is_some() {
+        if defer {
             let row = self.runs.len() - 1;
             self.pending = Some(self.pending.map_or(row, |old| old.min(row)));
         }
@@ -332,7 +340,7 @@ pub(super) fn place_end(view: HWND, button: HWND, side: i32, inset: i32) {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(feature = "chat-fixture")]
 pub(super) fn fixture_log(hwnd: HWND, file: std::fs::File) {
     // SAFETY: the fixture initializer runs on the UI thread after creation.
     unsafe {
@@ -413,13 +421,14 @@ pub(super) fn update(
         let anchor = v.anchor();
         v.remove_provisional();
         let dc = GetDC(Some(hwnd));
+        let defer = cues.len().saturating_sub(v.committed) > 16;
         for (i, cue) in cues.iter().enumerate().skip(v.committed) {
             let (source, text) = split(cue, tab);
-            v.push(dc, source, cue.start_ms, text, Some(i));
+            v.push(dc, source, cue.start_ms, text, Some(i), defer);
         }
         v.committed = cues.len();
         if let Some(text) = event {
-            v.push(dc, Source::Event, 0, text, None);
+            v.push(dc, Source::Event, 0, text, None, false);
         }
         let mut ordered = [partials[0].as_ref(), partials[1].as_ref()];
         if ordered[0]
@@ -430,7 +439,7 @@ pub(super) fn update(
         }
         for cue in ordered.into_iter().flatten() {
             let (source, text) = split(cue, tab);
-            v.push(dc, source, cue.start_ms, text, None);
+            v.push(dc, source, cue.start_ms, text, None, false);
         }
         ReleaseDC(Some(hwnd), dc);
         if v.focus.is_some_and(|i| i >= v.runs.len()) {
@@ -539,7 +548,7 @@ unsafe fn reflow_slice(hwnd: HWND) {
             let _ = KillTimer(Some(hwnd), 2);
         }
         v.restore(anchor);
-        #[cfg(debug_assertions)]
+        #[cfg(feature = "chat-fixture")]
         if let Some(log) = v.resize_log.as_mut() {
             use std::io::Write;
             let _ = writeln!(
