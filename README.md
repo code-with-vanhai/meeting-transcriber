@@ -51,8 +51,10 @@ never downloads them.
   overwritten; transcript export uses the same session name. Audio uses the
   Windows AAC encoder (96 kbps per file, about 43 MB/hour plus container overhead).
   Complete fragments are flushed about every two seconds of audio; an abrupt
-  shutdown can lose the in-progress tail. Closing or discarding the transcript
-  does not delete saved audio. An audio-write error does not stop transcription.
+  shutdown can lose the in-progress tail. The player may not show a duration
+  or seek bar after a crash; duration is written when the app finishes saving.
+  Closing or discarding the transcript does not delete saved audio. An
+  audio-write error does not stop transcription.
 - The microphone is off by default. Enable it before starting to transcribe the
   Windows default communications microphone separately. Use headphones to avoid
   picked-up speaker audio being transcribed again by the microphone.

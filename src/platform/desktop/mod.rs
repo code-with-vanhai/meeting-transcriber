@@ -43,7 +43,7 @@ use windows::{
 };
 
 use super::asr::Language;
-use crate::core::{clock, desktop_srt, desktop_text, desktop_text_suffix, Cue};
+use crate::core::{clock, desktop_command::*, desktop_srt, desktop_text, desktop_text_suffix, Cue};
 use theme::Kind;
 use worker::Event;
 
@@ -63,31 +63,6 @@ thread_local! {
 
 const WAKE: u32 = WM_APP + 1;
 const SUBTITLE_CLOSED: u32 = WM_APP + 2;
-const OPEN: usize = 101;
-const START: usize = 102;
-const STOP: usize = 103;
-const COPY: usize = 104;
-const TXT: usize = 105;
-const SRT: usize = 106;
-const DETAILS: usize = 107;
-const END: usize = 108;
-const LANGUAGE: usize = 109;
-const EDIT: usize = 110;
-const ERROR_TEXT: usize = 111;
-const AUX1: usize = 112;
-const AUX2: usize = 113;
-const REFRESH: usize = 114;
-const SUBTITLES: usize = 115;
-const TOPMOST: usize = 116;
-const MIC: usize = 117;
-const SOURCE: usize = 118;
-const TABS: usize = 119;
-const TABS_FILE: usize = 120;
-const TABS_LIVE: usize = 121;
-const ZOOM_IN: usize = 122;
-const ZOOM_OUT: usize = 123;
-const ZOOM_RESET: usize = 124;
-const RECORD: usize = 125;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
@@ -382,9 +357,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 }
             }
             WM_COMMAND => {
-                let id = wp.0 & 0xffff;
-                let code = wp.0 >> 16;
-                if code == 0 && (OPEN..=TABS).contains(&id) || code == 1 && id == SOURCE {
+                if let Some(id) = command(wp.0) {
                     enqueue(Pending::Action(id));
                 }
             }

@@ -168,12 +168,12 @@ impl Track {
         } else {
             Ok(())
         };
-        let flush = mp4.flush();
+        let finalize = mp4.finish();
         let has_audio = mp4.has_audio();
         drop(mp4);
         let error = error
             .or_else(|| encode.err())
-            .or_else(|| flush.err())
+            .or_else(|| finalize.err())
             .or_else(|| {
                 overflow
                     .then(|| io::Error::other("Bộ đệm lưu bản ghi đã đầy; chỉ giữ phần trước đó."))

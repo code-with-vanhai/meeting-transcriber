@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) mod desktop_command;
+
 mod export;
 #[cfg(any(test, all(windows, feature = "desktop")))]
 pub(crate) mod live_delivery;

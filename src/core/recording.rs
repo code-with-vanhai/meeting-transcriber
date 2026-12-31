@@ -136,7 +136,15 @@ impl Request {
             .folder
             .as_deref()
             .ok_or_else(|| io::Error::other("Không tìm thấy thư mục Documents."))?;
-        open(folder, &self.stem, mic)
+        open(folder, &self.stem, mic).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "Không tạo được bản ghi âm trong thư mục “{}”. Chi tiết hệ thống: {error}",
+                    folder.display()
+                ),
+            )
+        })
     }
 }
 
@@ -279,7 +287,12 @@ mod tests {
         input.packet(1, &[8]);
         input.packet(2, &[9]);
         assert!(!rx.overflow.load(Ordering::Acquire));
-        assert!(result.is_err());
+        let error = result
+            .err()
+            .ok_or_else(|| io::Error::other("unexpected recording file"))?;
+        let message = error.to_string();
+        assert!(message.starts_with("Không tạo được bản ghi âm trong thư mục"));
+        assert!(message.contains(&*path.to_string_lossy()));
         assert_eq!(fs::read(&path)?, b"not a folder");
         fs::remove_file(path)
     }

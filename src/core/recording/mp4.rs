@@ -1,8 +1,9 @@
-//! AAC-LC in an append-only ISO BMFF file. Each durable transaction consists of
-//! a complete moof+mdat. No header patch or index is required to read the prefix.
+//! AAC-LC in an ISO BMFF file. During recording, append and sync complete
+//! moof+mdat pairs without rewriting the initialization segment. At orderly
+//! shutdown, publish the total duration for players that do not infer it.
 use std::{
     fs::File,
-    io::{self, Write},
+    io::{self, Seek, SeekFrom, Write},
 };
 
 use super::{BYTES_PER_SECOND, FRAME, RATE};
@@ -17,11 +18,12 @@ pub(crate) struct Mp4 {
     seq: u32,
     frames: u64,
     committed: u64,
+    duration_offset: u64,
 }
 
 impl Mp4 {
     pub(crate) fn new(mut file: File) -> io::Result<Self> {
-        let init = header();
+        let (init, duration_offset) = header();
         file.write_all(&init)?;
         file.sync_data()?;
         Ok(Self {
@@ -31,6 +33,7 @@ impl Mp4 {
             seq: 1,
             frames: 0,
             committed: init.len() as u64,
+            duration_offset,
         })
     }
 
@@ -47,18 +50,45 @@ impl Mp4 {
         self.frames != 0
     }
 
-    pub(crate) fn flush(&mut self) -> io::Result<()> {
+    pub(crate) fn finish(&mut self) -> io::Result<()> {
+        let flush = self.flush();
+        // If flushing failed, the count still describes the previous synced
+        // fragments. Try to publish that duration without masking the error.
+        let duration = self.publish_duration();
+        flush.and(duration)
+    }
+
+    fn duration(&self) -> u64 {
+        self.frames * u64::from(FRAME)
+    }
+
+    fn publish_duration(&mut self) -> io::Result<()> {
+        if !self.has_audio() {
+            return Ok(());
+        }
+        // mvhd version 0 at 48 kHz supports >24 hours; Live is limited to 8.
+        let duration = u32::try_from(self.duration()).map_err(io::Error::other)?;
+        self.file.seek(SeekFrom::Start(self.duration_offset))?;
+        self.file.write_all(&duration.to_be_bytes())?;
+        self.file.sync_data()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_with(File::sync_data)
+    }
+
+    fn flush_with(&mut self, sync: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
         if self.sizes.is_empty() {
             return Ok(());
         }
-        let moof = fragment(self.seq, self.frames * u64::from(FRAME), &self.sizes);
+        let moof = fragment(self.seq, self.duration(), &self.sizes);
         let mdat_size = (self.bytes.len() as u32 + 8).to_be_bytes();
         let result = (|| {
             self.file.write_all(&moof)?;
             self.file.write_all(&mdat_size)?;
             self.file.write_all(b"mdat")?;
             self.file.write_all(&self.bytes)?;
-            self.file.sync_data()
+            sync(&self.file)
         })();
         if let Err(error) = result {
             // Keep the previous playable prefix when the filesystem allows it.
@@ -116,8 +146,9 @@ impl Boxes {
     }
 }
 
-fn header() -> Vec<u8> {
+fn header() -> (Vec<u8>, u64) {
     let mut b = Boxes::default();
+    let mut duration_offset = 0;
     b.box_(b"ftyp", |b| {
         b.raw(b"M4A ");
         b.u32(0);
@@ -127,6 +158,7 @@ fn header() -> Vec<u8> {
         b.full(b"mvhd", 0, |b| {
             b.zero(8);
             b.u32(RATE);
+            duration_offset = b.0.len() as u64;
             b.u32(0);
             b.u32(0x10000);
             b.u16(0x100);
@@ -205,7 +237,7 @@ fn header() -> Vec<u8> {
             });
         });
     });
-    b.0
+    (b.0, duration_offset)
 }
 
 fn fragment(seq: u32, decode_time: u64, sizes: &[u32]) -> Vec<u8> {
@@ -249,8 +281,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prefix_survives_writer_drop_without_finalization() -> io::Result<()> {
+    fn with_file(test: impl FnOnce(Mp4, &std::path::Path) -> io::Result<()>) -> io::Result<()> {
         use std::fs;
         let folder = std::env::temp_dir().join(format!(
             "meeting-mp4-{}-{}",
@@ -261,20 +292,99 @@ mod tests {
                 .as_nanos()
         ));
         let (out, _) = super::super::open(&folder, "test", false)?;
-        let result = (|| -> io::Result<()> {
-            let mut writer = Mp4::new(out.file)?;
-            assert!(!writer.has_audio());
+        let result = Mp4::new(out.file).and_then(|writer| test(writer, &out.path));
+        result.and(fs::remove_dir_all(folder))
+    }
+
+    fn movie_duration(bytes: &[u8]) -> io::Result<u32> {
+        let kind = bytes
+            .windows(4)
+            .position(|x| x == b"mvhd")
+            .ok_or_else(|| io::Error::other("missing movie header"))?;
+        Ok(u32::from_be_bytes(
+            bytes[kind + 20..kind + 24]
+                .try_into()
+                .map_err(io::Error::other)?,
+        ))
+    }
+
+    #[test]
+    fn complete_fragments_store_their_duration_without_touching_the_header() -> io::Result<()> {
+        with_file(|mut writer, path| {
+            let init = std::fs::read(path)?;
+            for fragment in 0..3 {
+                for _ in 0..FRAMES {
+                    writer.frame(&[10, 20, 30])?;
+                }
+                let data = std::fs::read(path)?;
+                assert_eq!(&data[..init.len()], &init);
+                let offset = fragment * FRAMES;
+                let entries = &data[init.len()..];
+                let tfdt = entries
+                    .windows(4)
+                    .rposition(|x| x == b"tfdt")
+                    .ok_or_else(|| io::Error::other("missing fragment decode time"))?;
+                let trun = entries
+                    .windows(4)
+                    .rposition(|x| x == b"trun")
+                    .ok_or_else(|| io::Error::other("missing fragment frame count"))?;
+                let start = u64::from_be_bytes(
+                    entries[tfdt + 8..tfdt + 16]
+                        .try_into()
+                        .map_err(io::Error::other)?,
+                );
+                let count = u32::from_be_bytes(
+                    entries[trun + 8..trun + 12]
+                        .try_into()
+                        .map_err(io::Error::other)?,
+                );
+                assert_eq!(start, offset as u64 * u64::from(FRAME));
+                assert_eq!(count as usize, FRAMES);
+                assert_eq!(
+                    start + u64::from(count) * u64::from(FRAME),
+                    writer.duration()
+                );
+            }
+            let prefix = std::fs::read(path)?;
+            writer.frame(&[40, 50, 60])?;
+            drop(writer);
+            assert_eq!(std::fs::read(path)?, prefix);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn clean_end_publishes_duration_including_the_short_final_fragment() -> io::Result<()> {
+        with_file(|mut writer, path| {
+            for _ in 0..FRAMES + 3 {
+                writer.frame(&[10, 20, 30])?;
+            }
+            writer.finish()?;
+            let data = std::fs::read(path)?;
+            assert_eq!(movie_duration(&data)?, (FRAMES as u32 + 3) * FRAME);
+            assert!(data.ends_with(&[10, 20, 30].repeat(3)));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn write_failure_rolls_back_fragment_and_publishes_only_saved_frames() -> io::Result<()> {
+        with_file(|mut writer, path| {
             for _ in 0..FRAMES {
                 writer.frame(&[10, 20, 30])?;
             }
-            assert!(writer.has_audio());
-            let prefix = fs::read(&out.path)?;
+            let prefix = std::fs::read(path)?;
             writer.frame(&[40, 50, 60])?;
-            drop(writer);
-            assert_eq!(fs::read(&out.path)?, prefix);
-            assert!(prefix.ends_with(&[10, 20, 30]));
+            assert!(writer
+                .flush_with(|_| Err(io::Error::other("injected sync failure")))
+                .is_err());
+            assert_eq!(std::fs::read(path)?, prefix);
+            writer.finish()?;
+            let data = std::fs::read(path)?;
+            assert_eq!(movie_duration(&data)?, FRAMES as u32 * FRAME);
+            assert_eq!(data.len(), prefix.len());
+            assert!(data.ends_with(&[10, 20, 30]));
             Ok(())
-        })();
-        result.and(fs::remove_dir_all(folder))
+        })
     }
 }

@@ -31,7 +31,8 @@ Get-ChildItem -LiteralPath $dir -Filter *.m4a | Where-Object FullName -NotIn $be
    status says it is saving, speak/play markers separated by at least 10 seconds
    of actual loopback idle, and repeat near the end of a 30-minute session.
    Stop, export SRT, and confirm the displayed audio names/folder and export
-   basename. Open in the standard Windows Media Player and seek to the early
+   basename. Open in the standard Windows Media Player, verify the displayed
+   duration is finite and matches the audio through the end, and seek to the early
    and late SRT ranges. Record the audible marker position minus its SRT
    timestamp at each point and the change in offset; use source fixture marker
    times to distinguish recognition boundary error from recording drift.
@@ -45,7 +46,9 @@ Get-ChildItem -LiteralPath $dir -Filter *.m4a | Where-Object FullName -NotIn $be
    Open the newly created file from the listing in Windows Media Player. Verify
    it plays and seeks, and measure the missing tail against the fixture clock.
    Repeat while the loopback endpoint is temporarily idle. Record player name
-   and version, last playable marker, and whether seeking still works.
+   and version, last playable marker, and whether seeking still works. An
+   interrupted file retains its committed fragments but may show no duration
+   or seek bar in Windows Media Player: the header is not rewritten during capture.
 5. In an isolated test profile with no existing recording folder, deliberately
    block folder creation with `New-Item -ItemType File -Path $dir -ErrorAction Stop`.
    Start with recording checked; expect a warning, intelligible transcript and
