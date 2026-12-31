@@ -87,13 +87,6 @@ impl Ui {
     pub(super) fn stop(&mut self) {
         if let Some(job) = &self.job {
             job.stop.store(true, Ordering::Relaxed);
-            if let Mode::Live {
-                mic_stop: Some(mic_stop),
-                ..
-            } = &job.mode
-            {
-                mic_stop.store(true, Ordering::Relaxed);
-            }
             if matches!(job.mode, Mode::Live { .. }) {
                 self.live_show_banner();
             } else {
@@ -171,10 +164,7 @@ impl Ui {
             }
         }
         if let Some(mut partial) = latest {
-            if matches!(
-                self.mic_status(),
-                Some(live::MicStatus::Muted | live::MicStatus::Unavailable)
-            ) {
+            if self.mic_unavailable() {
                 partial[1] = None;
             }
             self.partial = partial;

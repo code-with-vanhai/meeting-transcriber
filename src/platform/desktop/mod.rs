@@ -72,7 +72,6 @@ enum Tab {
 
 #[derive(Clone, Copy)]
 enum Aux {
-    MicOff,
     Headphones,
     Relocate,
     Refresh,
@@ -98,13 +97,8 @@ impl Banner {
 }
 
 enum Mode {
-    File {
-        duration: Option<u64>,
-    },
-    Live {
-        mic_stop: Option<Arc<AtomicBool>>,
-        updates: Arc<worker::LiveUpdates>,
-    },
+    File { duration: Option<u64> },
+    Live { updates: Arc<worker::LiveUpdates> },
 }
 
 struct Job {
@@ -131,7 +125,6 @@ pub(super) struct Ui {
     subtitles: HWND,
     record: HWND,
     record_on: bool,
-    mic_toggle: HWND,
     language_label: HWND,
     language: HWND,
     start: HWND,
@@ -408,13 +401,6 @@ impl Drop for Ui {
     fn drop(&mut self) {
         if let Some(job) = self.job.take() {
             job.stop.store(true, Ordering::Relaxed);
-            if let Mode::Live {
-                mic_stop: Some(stop),
-                ..
-            } = job.mode
-            {
-                stop.store(true, Ordering::Relaxed);
-            }
         }
         // SAFETY: the message loop has exited; owned windows and the font go first.
         unsafe {

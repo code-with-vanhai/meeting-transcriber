@@ -92,14 +92,13 @@ pub(super) fn bubble(
 
 thread_local! {
     static GDIP: Cell<bool> = const { Cell::new(false) };
-    static UI_STATE: Cell<PaintState> = const { Cell::new(PaintState { live: false, checked: false, muted: false, bands: (0,0), card: None, banner: None }) };
+    static UI_STATE: Cell<PaintState> = const { Cell::new(PaintState { live: false, checked: false, bands: (0,0), card: None, banner: None }) };
 }
 
 #[derive(Clone, Copy)]
 struct PaintState {
     live: bool,
     checked: bool,
-    muted: bool,
     bands: (i32, i32),
     card: Option<RECT>,
     banner: Option<(RECT, Kind)>,
@@ -108,7 +107,6 @@ struct PaintState {
 pub(super) fn state(
     live: bool,
     checked: bool,
-    muted: bool,
     bands: (i32, i32),
     card: Option<RECT>,
     banner: Option<(RECT, Kind)>,
@@ -116,7 +114,6 @@ pub(super) fn state(
     UI_STATE.set(PaintState {
         live,
         checked,
-        muted,
         bands,
         card,
         banner,
@@ -466,7 +463,6 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
         let tab = id == TABS_FILE || id == TABS_LIVE;
         let active = tab && (id == TABS_LIVE) == state.live;
         let primary = id == START || id == STOP || active;
-        let muted = id == MIC_TOGGLE && state.muted;
         let mut face = if disabled {
             p.disabled
         } else if primary {
@@ -477,8 +473,6 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
             }
         } else if id == RECORD && state.checked {
             p.soft
-        } else if muted {
-            theme::face_color(Kind::Warning)
         } else {
             normal
         };
@@ -490,13 +484,11 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
             } else {
                 p.accent_ink
             }
-        } else if muted {
-            theme::text_color(Kind::Warning)
         } else {
             theme::text_color(Kind::Neutral)
         };
         if !disabled && !p.hc && (pressed || hovering) {
-            face = if !primary && !muted {
+            face = if !primary {
                 p.soft
             } else {
                 ((face & 0xfefefe) >> 1)
@@ -579,7 +571,7 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
             };
             chat_view::draw_text(dc, &data[..n], &mut title, DT_SINGLELINE | DT_NOPREFIX);
             let hint = if state.checked {
-                w!("Lưu một tệp âm thanh gồm âm thanh máy tính và micro của bạn.")
+                w!("Lưu một tệp gồm âm thanh máy tính và micro của bạn, kể cả khi bạn tắt micro trong Teams.")
             } else {
                 w!("Không lưu âm thanh. Micro sẽ không được mở.")
             };

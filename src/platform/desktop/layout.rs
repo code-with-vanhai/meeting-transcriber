@@ -128,7 +128,7 @@ impl Ui {
                 y += row + gap;
                 place(self.source_hint, 0, y, width, line);
                 y += line + dip(10);
-                let card = (3 * line + gap + dip(5)).max(dip(54));
+                let card = (4 * line + gap + dip(5)).max(dip(66));
                 place(self.record, 0, y, width, card);
                 y += card;
             } else {
@@ -236,19 +236,7 @@ impl Ui {
             }
             let primary_top = util_top + row + gap;
             place(self.start, 0, primary_top, width, primary);
-            let mic_width = if self.mic_status().is_some() {
-                (dip(140) * self.text_scale / 100).min(width / 2) + gap
-            } else {
-                0
-            };
-            place(self.mic_toggle, 0, primary_top, mic_width - gap, primary);
-            place(
-                self.stop,
-                mic_width,
-                primary_top,
-                width - mic_width,
-                primary,
-            );
+            place(self.stop, 0, primary_top, width, primary);
             place(
                 self.end,
                 (width - end_diameter) / 2,
@@ -259,7 +247,6 @@ impl Ui {
             chrome::state(
                 live,
                 self.record_on,
-                self.mic_status() == Some(live::MicStatus::Muted),
                 (header, bar_top),
                 status_card,
                 banner_card,
@@ -273,7 +260,7 @@ impl Ui {
         }
     }
 
-    fn controls_all(&self) -> [HWND; 26] {
+    fn controls_all(&self) -> [HWND; 25] {
         [
             self.tab_live,
             self.tab_file,
@@ -290,7 +277,6 @@ impl Ui {
             self.run_hint,
             self.start,
             self.stop,
-            self.mic_toggle,
             self.details,
             self.error_text,
             self.aux1,

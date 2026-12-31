@@ -39,12 +39,10 @@ Get-ChildItem -LiteralPath $dir -Filter *.m4a | Where-Object FullName -NotIn $be
    Restart twice within the same minute to verify exclusive naming. Reopen the
    app and check the preference was remembered.
 3. Verify exactly one new `.m4a` includes both distinct markers, including a
-   simultaneous section without audible clipping. Click **Tắt micro** while
-   speaking; repeat both markers, verify only the output marker remains after
-   the click and the output has not shifted against the SRT. Click **Bật micro**
-   and confirm a new local marker appears in both the file and transcript.
-   Repeat three times during continuous playback; spoken markers wholly inside
-   muted spans must appear in neither. The device remains open while muted.
+   simultaneous section without audible clipping. In a test Teams call, mute
+   yourself in Teams and repeat the local marker. It must still appear as
+   `Tôi:` and in the recording, as the pre-start hint explains. Verify there
+   is no separate microphone control, and **Dừng** spans the full action row.
    Repeat using a different device format (e.g. Bluetooth) and compare alignment
    again after 30 minutes. Suspend and resume during another run; confirm both
    sources recover if Windows keeps the endpoints. Repeat with Documents on a
@@ -67,7 +65,7 @@ Get-ChildItem -LiteralPath $dir -Filter *.m4a | Where-Object FullName -NotIn $be
 
 ### Live recovery and controls
 
-- **Khung chat:** Compare ready, recording-off/on, muted, lost-mic/speaker, recording-error, stopped, missing-model and File states with C-01–C-16. At minimum size and 100/150/200% DPI, verify 16 DIP margin on both sides of the four-button row, disabled label contrast, dark/high-contrast text, and at least 120 DIP transcript room with a banner. Resize across monitors while capturing; verify long bubbles wrap and don't flicker. Scroll up during updates: content under the cursor stays put; **Về cuối** and End follow newest. Verify Tab, arrows, Home/End, PgUp/PgDn, Space, Shift+click/arrow, context copy, Ctrl+A/C, Ctrl+Shift+C and TXT share the same `Tôi:` attribution. Check repeated open/close and DPI moves for growth in GDI objects. Custom screen-reader list items are not implemented.
+- **Khung chat:** Compare ready, recording-off/on, lost-mic/speaker, recording-error, stopped, missing-model and File states with the option C mockups. Skip C-05; use the full-width Stop row from C-04 in every running state. At minimum size and 100/150/200% DPI, verify the entire recording hint is visible, 16 DIP margin on both sides of the four-button row, disabled label contrast, dark/high-contrast text, and at least 120 DIP transcript room with a banner. Resize across monitors while capturing; verify long bubbles wrap and don't flicker. Scroll up during updates: content under the cursor stays put; **Về cuối** and End follow newest. Verify Tab, arrows, Home/End, PgUp/PgDn, Space, Shift+click/arrow, context copy, Ctrl+A/C, Ctrl+Shift+C and TXT share the same `Tôi:` attribution. Check repeated open/close and DPI moves for growth in GDI objects. Custom screen-reader list items are not implemented.
 - **Synthetic transcript (debug build only):** Run `cargo build --locked --features desktop` on Windows, then `$env:MEETING_TRANSCRIBER_CHAT_FIXTURE='1'; .\target\debug\meeting-transcriber.exe` in PowerShell. This opens 5,000 mixed-length sample lines with no capture or model loading. Remove the variable afterward. Use it for resize, tall bubble scrolling, selection, copying and GDI handle checks. The release ZIP does not include this fixture.
 
 - **UI not draining:** With speech playing to the selected output, hold the detached subtitle context menu open for 25 seconds. On dismissal, expect all finalized lines in order, only the current partial (if any), no overload, and recording still active. Repeat while dragging the main window. Compare export with the spoken fixture.

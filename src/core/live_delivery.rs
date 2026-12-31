@@ -151,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn mic_off_skips_expired_tail_without_stopping_speaker() {
+    fn ended_mic_skips_expired_tail_without_stopping_speaker() {
         let mut mic = Some(1..=4);
         let mut speaker = Vec::new();
         let mut mic_committed = Vec::new();
@@ -190,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn mic_off_does_not_finalize_cancelled_or_overloaded_audio() {
+    fn ended_mic_does_not_finalize_cancelled_or_overloaded_audio() {
         for error in [io::ErrorKind::Interrupted, io::ErrorKind::Other] {
             let mut mic = Some(());
             let mut finalized = false;

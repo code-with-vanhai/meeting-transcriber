@@ -41,26 +41,6 @@ fn mix_preserves_solo_level_and_limits_overlap_without_wrap() {
 }
 
 #[test]
-fn repeated_mid_packet_mute_rejoins_at_the_original_time_without_shifting_speaker() -> Result<(), ()>
-{
-    let (mut speaker, mut mic, mut mixer) = mixer();
-    speaker.packet(at(0), &[800; 8]);
-    let mut gate = crate::core::mic_gate::MicGate::default();
-    for n in [2, 4, 5, 7] {
-        gate.toggle(at(n));
-    }
-    gate.send(at(0), at(8), &[1600; 8], |time, pcm| {
-        mic.packet(time, pcm);
-        Ok::<_, ()>(())
-    })?;
-    drop((speaker, mic));
-    let mut block = [0; 8];
-    assert_eq!(mixer.poll(at(8), &mut block), Some(8));
-    assert_eq!(block, [2400, 2400, 800, 800, 2400, 800, 800, 2400]);
-    Ok(())
-}
-
-#[test]
 fn missing_mic_does_not_delay_or_truncate_speaker() {
     let (mut speaker, mic, mut mixer) = mixer();
     drop(mic);

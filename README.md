@@ -57,8 +57,7 @@ never downloads them.
   Closing or discarding the transcript does not delete saved audio. An
   audio-write error does not stop transcription.
 - With recording enabled, microphone speech is transcribed as **Tôi**.
-  **Tắt micro** excludes microphone audio from the recording and transcript.
-  **Bật micro** resumes it in the same session; the selected output continues.
+  It is captured until **Dừng**, even if you mute yourself in Teams.
   A missing or disconnected mic is reported
   without stopping the selected output. Headphones reduce echo in the
   recording and duplicate speech in the transcript; there is no echo cancellation.

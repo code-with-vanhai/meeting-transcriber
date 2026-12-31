@@ -16,7 +16,6 @@ pub(crate) const REFRESH: usize = 114;
 pub(crate) const SUBTITLES: usize = 115;
 pub(crate) const SOURCE: usize = 118;
 pub(crate) const COPY_SELECTED: usize = 126;
-pub(crate) const MIC_TOGGLE: usize = 127;
 pub(crate) const TABS_FILE: usize = 120;
 pub(crate) const TABS_LIVE: usize = 121;
 pub(crate) const ZOOM_IN: usize = 122;
@@ -30,7 +29,7 @@ pub(crate) fn command(wparam: usize) -> Option<usize> {
         // BN_CLICKED (also commands posted by the transcript context menu).
         (
             OPEN | START | STOP | COPY | TXT | SRT | DETAILS | END | AUX1 | AUX2 | REFRESH
-            | SUBTITLES | RECORD | TABS_FILE | TABS_LIVE | COPY_SELECTED | MIC_TOGGLE,
+            | SUBTITLES | RECORD | TABS_FILE | TABS_LIVE | COPY_SELECTED,
             0,
         ) => Some(id),
         (SOURCE, 1) => Some(id), // CBN_SELCHANGE
@@ -61,7 +60,6 @@ mod tests {
             TABS_FILE,
             TABS_LIVE,
             COPY_SELECTED,
-            MIC_TOGGLE,
         ] {
             assert_eq!(command(id), Some(id), "control {id}");
             assert_eq!(command(id | (1 << 16)), None);

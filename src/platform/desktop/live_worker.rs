@@ -61,11 +61,10 @@ impl<'scope> Channel<'scope> {
         queued: &'scope AudioBudget,
         wake: &'scope SyncSender<()>,
         mut recording: Input,
-        updates: &'scope LiveUpdates,
     ) -> Self {
         let (send, inbox) = mpsc::sync_channel(QUEUE);
         let handle = scope.spawn(move || {
-            let mut deliver = |time, samples: &[i16], discontinuity| {
+            let result = live_capture::capture(id, stop, |time, samples, discontinuity| {
                 let n = samples.len() as u64;
                 if !queued.reserve(n) {
                     return Err(overload());
@@ -87,20 +86,6 @@ impl<'scope> Channel<'scope> {
                 recording.packet(time, samples);
                 let _ = wake.try_send(());
                 Ok(())
-            };
-            // Keep the device open during mute; dropping/reopening the Windows
-            // default can switch devices or fail. Gate before both audio queues.
-            let result = live_capture::capture(id, stop, |time, samples, discontinuity| {
-                if id.is_some() {
-                    return deliver(time, samples, discontinuity);
-                }
-                let Ok(gate) = updates.mic_gate.try_lock() else {
-                    // Drop instead of waiting on the UI; fail closed.
-                    return Ok(());
-                };
-                gate.send(time, live_capture::now()?, samples, |at, pcm| {
-                    deliver(at, pcm, discontinuity && at == time)
-                })
             });
             drop(send);
             let _ = wake.try_send(());
@@ -337,14 +322,13 @@ impl Metrics {
 
 pub(in crate::platform::desktop) fn run_live(
     id: &str,
-    mic: Option<&AtomicBool>,
     lang: Language,
     stop: &AtomicBool,
     tx: &SyncSender<Event>,
     updates: &LiveUpdates,
     recording: Option<Request>,
 ) {
-    let result = recognize(id, mic, lang, stop, updates, recording, tx);
+    let result = recognize(id, lang, stop, updates, recording, tx);
     let (cues, result, user_stopped) =
         result.unwrap_or_else(|error| (Vec::new(), Err(error), false));
     let _ = tx.send(Event::Finished(cues, result, user_stopped));
@@ -354,7 +338,6 @@ type Outcome = (Vec<Cue>, io::Result<()>, bool);
 
 fn recognize(
     id: &str,
-    mic: Option<&AtomicBool>,
     lang: Language,
     stop: &AtomicBool,
     updates: &LiveUpdates,
@@ -365,7 +348,8 @@ fn recognize(
     let mut metrics = Metrics::open()?;
     let origin = live_capture::now()?;
     let mut speaker_feed = Feed::new(Recognizer::new(&models, lang, true)?, origin, "");
-    let mut mic_feed = mic
+    let mut mic_feed = recording
+        .as_ref()
         .map(|_| Recognizer::new(&models, lang, true))
         .transpose()?
         .map(|engine| Feed::new(engine, origin, "Tôi: "));
@@ -390,17 +374,10 @@ fn recognize(
             )));
             (Input::default(), Input::default())
         });
-        let speaker = Channel::start(
-            scope,
-            Some(id),
-            stop,
-            &speaker_queued,
-            &wake,
-            speaker_input,
-            updates,
-        );
-        let mut microphone = mic
-            .map(|stop| Channel::start(scope, None, stop, &mic_queued, &wake, mic_input, updates));
+        let speaker = Channel::start(scope, Some(id), stop, &speaker_queued, &wake, speaker_input);
+        let mut microphone = mic_feed
+            .as_ref()
+            .map(|_| Channel::start(scope, None, stop, &mic_queued, &wake, mic_input));
         let mut live = Live {
             updates,
             cues: &mut cues,
@@ -442,20 +419,19 @@ fn recognize(
                 }
             }
             if let Some(feed) = mic_feed.as_mut() {
-                let mic_off = || mic.is_some_and(|stop| stop.load(Relaxed));
-                // Drain the mic tail independently on mute or device loss.
+                // Drain a lost microphone independently; the speaker stays live.
                 let mic_ended = microphone
                     .as_ref()
                     .is_some_and(|channel| channel.handle.is_finished());
                 let skipped = stop_microphone(
                     &mut microphone,
-                    mic_off() || mic_ended,
+                    mic_ended,
                     feed,
                     |channel, feed| {
                         let deadline = Instant::now() + STOP_GRACE;
                         let tail = channel.join();
                         if let Err(error) = &tail.result {
-                            report_mic_loss(mic, tx, error);
+                            report_mic_loss(tx, error);
                         }
                         let preserve = preserve_tail(true, &[&tail.result]);
                         let (decode, skipped) = tail.finish(
@@ -472,7 +448,7 @@ fn recognize(
             }
             if let Some((channel, feed)) = microphone.as_ref().zip(mic_feed.as_mut()) {
                 for _ in 0..MIC_BATCH {
-                    if stop.load(Relaxed) || mic.is_some_and(|stop| stop.load(Relaxed)) {
+                    if stop.load(Relaxed) {
                         break;
                     }
                     match channel.inbox.try_recv() {
@@ -504,14 +480,11 @@ fn recognize(
         })();
         let user_stopped = !ended && run.is_ok() && stop.load(Relaxed);
         stop.store(true, Relaxed);
-        if let Some(mic_stop) = mic {
-            mic_stop.store(true, Relaxed);
-        }
         let stopped_at = Instant::now();
         let speaker = speaker.join();
         let microphone = microphone.map(Channel::join);
         if let Some(Err(error)) = microphone.as_ref().map(|tail| &tail.result) {
-            report_mic_loss(mic, tx, error);
+            report_mic_loss(tx, error);
         }
         let preserve = run.is_ok() && preserve_tail(user_stopped, &[&speaker.result]);
         let deadline = stopped_at + if preserve { STOP_GRACE } else { Duration::ZERO };
@@ -546,10 +519,7 @@ fn recognize(
     Ok((cues, result.0, result.1))
 }
 
-fn report_mic_loss(mic: Option<&AtomicBool>, tx: &SyncSender<Event>, error: &io::Error) {
-    if let Some(stop) = mic {
-        stop.store(true, Relaxed);
-    }
+fn report_mic_loss(tx: &SyncSender<Event>, error: &io::Error) {
     let _ = tx.send(Event::Recording(recording::Update::MicUnavailable(
         error.to_string(),
     )));

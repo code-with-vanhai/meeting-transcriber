@@ -19,16 +19,8 @@ pub(super) struct Live {
     saved_audio: Option<PathBuf>,
     recording_error: Option<String>,
     mic_warning: Option<String>,
-    mic_muted: bool,
     recording_gap: bool,
     pub(super) model_missing: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MicStatus {
-    Enabled,
-    Muted,
-    Unavailable,
 }
 
 pub(super) struct Endpoint {
@@ -55,59 +47,8 @@ impl Ui {
             .and_then(|index| self.live.devices.get(index))
     }
 
-    pub(super) fn mic_status(&self) -> Option<MicStatus> {
-        let Mode::Live {
-            mic_stop: Some(_), ..
-        } = &self.job.as_ref()?.mode
-        else {
-            return None;
-        };
-        if self.live.mic_warning.is_some() {
-            return Some(MicStatus::Unavailable);
-        }
-        Some(if self.live.mic_muted {
-            MicStatus::Muted
-        } else {
-            MicStatus::Enabled
-        })
-    }
-
-    pub(super) fn toggle_live_mic(&mut self) {
-        if self
-            .mic_status()
-            .is_none_or(|status| status == MicStatus::Unavailable)
-        {
-            return;
-        }
-        let Some(Job {
-            mode: Mode::Live { updates, .. },
-            stop,
-            ..
-        }) = &self.job
-        else {
-            return;
-        };
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        let toggled = {
-            let mut gate = updates.mic_gate.lock().unwrap_or_else(|e| e.into_inner());
-            live_capture::now().map(|at| gate.toggle(at))
-        };
-        let Ok(enabled) = toggled else {
-            self.stop();
-            return;
-        };
-        self.live.mic_muted = !enabled;
-        self.partial[1] = None;
-        self.update_chat(Some(&format!(
-            "Micro {} lúc {}",
-            if enabled { "bật" } else { "tắt" },
-            clock(self.live_elapsed_ms().unwrap_or(0)),
-        )));
-        self.show_subtitles(self.partial_text());
-        self.live_show_banner();
-        self.layout(false);
+    pub(super) fn mic_unavailable(&self) -> bool {
+        self.live.mic_warning.is_some()
     }
 
     /// Rescans render endpoints, keeping an explicit choice when it still exists.
@@ -178,7 +119,7 @@ impl Ui {
             .job
             .as_ref()
             .is_some_and(|job| job.stop.load(Ordering::Relaxed));
-        let mic = !stopping && self.mic_status() == Some(MicStatus::Enabled);
+        let mic = running && !stopping && self.record_on && !self.mic_unavailable();
         let mut banner = if !self.has_devices() {
             Banner {
                 kind: Kind::Warning,
@@ -202,10 +143,7 @@ impl Ui {
                 kind: Kind::Warning,
                 text: "! Loa ngoài có thể lọt vào micro, gây tiếng vọng và lời chép lặp. Nên dùng tai nghe.".into(),
                 detail: None,
-                actions: [
-                    mic.then_some((Aux::MicOff, "Tắt micro")),
-                    mic.then_some((Aux::Headphones, "Tôi dùng tai nghe")),
-                ],
+                actions: [mic.then_some((Aux::Headphones, "Tôi dùng tai nghe")), None],
             }
         } else if running {
             Banner::plain("")
@@ -241,10 +179,8 @@ impl Ui {
             return;
         }
         let record = self.record_on;
-        let mic_stop = record.then(|| Arc::new(AtomicBool::new(false)));
         let updates = Arc::new(worker::LiveUpdates::default());
         let mode = Mode::Live {
-            mic_stop: mic_stop.clone(),
             updates: Arc::clone(&updates),
         };
         let lang = self.language();
@@ -259,15 +195,7 @@ impl Ui {
             stem,
         });
         if !self.begin(mode, move |stop, tx| {
-            worker::run_live(
-                &id,
-                mic_stop.as_deref(),
-                lang,
-                stop,
-                tx,
-                &updates,
-                recording,
-            )
+            worker::run_live(&id, lang, stop, tx, &updates, recording)
         }) {
             return;
         }
@@ -276,7 +204,6 @@ impl Ui {
         self.live.recording_error = None;
         self.live.recording_gap = false;
         self.live.mic_warning = None;
-        self.live.mic_muted = false;
         self.live.anchor = None;
         self.live.lost_banner = None;
         self.live.headphones_dismissed = false;
@@ -433,24 +360,12 @@ impl Ui {
             "Không lưu bản ghi âm."
         } else if self.live.anchor.is_none() && !self.live.recording {
             "Đang tải mô hình…"
+        } else if self.mic_unavailable() {
+            "Đang ghi âm thanh máy tính."
         } else {
-            match self.mic_status() {
-                Some(MicStatus::Muted) => {
-                    "Đang lưu bản ghi âm. Micro đang tắt: lời của bạn không được ghi và chép."
-                }
-                Some(MicStatus::Unavailable) => "Đang ghi âm thanh máy tính.",
-                _ => "Đang lưu bản ghi âm, gồm micro của bạn.",
-            }
+            "Đang lưu bản ghi âm, gồm micro của bạn."
         };
         set(self.run_hint, hint);
-        set(
-            self.mic_toggle,
-            if self.mic_status() == Some(MicStatus::Muted) {
-                "Bật micro"
-            } else {
-                "Tắt micro"
-            },
-        );
         COLORS.with(|c| {
             c.borrow_mut().insert(
                 self.run_dot.0 as usize,

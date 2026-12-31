@@ -98,7 +98,6 @@ impl Ui {
             txt: button(w!("Xuất TXT"), TXT)?,
             srt: button(w!("Xuất SRT"), SRT)?,
             subtitles: button(w!("Phụ đề tách rời"), SUBTITLES)?,
-            mic_toggle: button(w!("Tắt micro"), MIC_TOGGLE)?,
             start: button(w!("Chép lời"), START)?,
             stop: button(w!("Dừng"), STOP)?,
             end: button(w!("Về cuối bản chép (End)"), END)?,
@@ -189,7 +188,6 @@ impl Ui {
         let running = self.job.is_some();
         let file = self.tab == Tab::File;
         let has_text = !self.cues.is_empty();
-        let mic = self.mic_status();
         let blocked = self.live.model_missing;
         let detail = self.banner.detail.is_some();
         let has_banner = self.banner_visible();
@@ -238,7 +236,6 @@ impl Ui {
                 (self.progress, file && running),
                 (self.start, !running),
                 (self.stop, running),
-                (self.mic_toggle, mic.is_some()),
                 (self.status, has_banner),
                 (self.details, detail),
                 (self.error_text, self.expanded && detail),
@@ -256,10 +253,6 @@ impl Ui {
                 (self.open, !running),
                 (self.start, can_start && !running),
                 (self.stop, can_stop),
-                (
-                    self.mic_toggle,
-                    mic.is_some_and(|x| x != live::MicStatus::Unavailable) && can_stop,
-                ),
                 (self.refresh, !running),
                 (self.source, !running && self.live_has_devices()),
                 (self.record, !running),
@@ -278,7 +271,6 @@ impl Ui {
                 self.tab_file,
                 self.record,
                 self.status,
-                self.mic_toggle,
             ] {
                 let _ = InvalidateRect(Some(control), None, control == self.window);
             }

@@ -4,7 +4,6 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
-        Mutex,
     },
     time::{Duration, Instant},
 };
@@ -37,7 +36,6 @@ pub(super) enum Event {
 pub(super) struct LiveUpdates {
     pub(super) mailbox: Mailbox,
     pub(super) closing: AtomicBool,
-    pub(super) mic_gate: Mutex<crate::core::mic_gate::MicGate>,
 }
 
 fn load(lang: Language) -> io::Result<asr::Models> {

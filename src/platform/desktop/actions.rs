@@ -17,7 +17,6 @@ impl Ui {
                     self.open,
                     self.refresh,
                     self.record,
-                    self.mic_toggle,
                     self.start,
                     self.stop,
                     self.copy,
@@ -86,7 +85,6 @@ impl Ui {
             SOURCE => self.source_changed(),
             REFRESH => self.refresh_devices(),
             SUBTITLES => self.toggle_subtitles(),
-            MIC_TOGGLE => self.toggle_live_mic(),
             ZOOM_IN | ZOOM_OUT | ZOOM_RESET => subtitles::zoom(
                 self.sub,
                 match id {
@@ -164,7 +162,6 @@ impl Ui {
 
     fn run_aux(&mut self, aux: Aux) {
         match aux {
-            Aux::MicOff => self.toggle_live_mic(),
             Aux::Headphones => {
                 self.live.headphones_dismissed = true;
                 self.live_show_banner();
