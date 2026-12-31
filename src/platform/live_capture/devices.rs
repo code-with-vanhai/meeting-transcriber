@@ -105,7 +105,7 @@ fn property<T>(
     taken
 }
 
-fn friendly_name(endpoint: &IMMDevice) -> Option<String> {
+pub(super) fn friendly_name(endpoint: &IMMDevice) -> Option<String> {
     property(endpoint, &FRIENDLY_NAME, |value| {
         // SAFETY: `vt` selects the LPWSTR member; the string stays owned by the variant
         // until PropVariantClear and is NUL-terminated.

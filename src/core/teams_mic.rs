@@ -4,6 +4,7 @@ pub(crate) enum Label {
     Live,
     Muted,
     Unknown,
+    Presence,
 }
 
 #[derive(Clone, Copy)]
@@ -26,16 +27,22 @@ pub(crate) fn parse(source: Source, name: &str) -> Option<Label> {
     let [muted, live] = LABELS[source as usize];
     let (is_muted, is_live) = match source {
         Source::Button => (name.contains(muted), name.contains(live)),
-        Source::Tray => (name.starts_with(muted), name.starts_with(live)),
+        Source::Tray => {
+            let first = name.lines().next()?.split(" | ").next()?;
+            if !first.starts_with("microphone") && !first.starts_with("privacy microphone") {
+                return None;
+            }
+            (first.starts_with(muted), first.starts_with(live))
+        }
     };
     if is_muted {
         Some(Label::Muted)
     } else if is_live {
         Some(Label::Live)
-    } else if matches!(source, Source::Button)
-        || (name.contains("microsoft teams") && name.trim() != "microsoft teams")
-    {
+    } else if matches!(source, Source::Button) {
         Some(Label::Unknown)
+    } else if name.contains("microsoft teams") {
+        Some(Label::Presence)
     } else {
         None
     }
@@ -56,7 +63,8 @@ impl Signal {
         self.label = Some(match (self.label, label) {
             (Some(Label::Muted), _) | (_, Label::Muted) => Label::Muted,
             (Some(Label::Unknown), _) | (_, Label::Unknown) => Label::Unknown,
-            _ => Label::Live,
+            (Some(Label::Live), _) | (_, Label::Live) => Label::Live,
+            _ => Label::Presence,
         });
     }
 }
@@ -69,6 +77,7 @@ pub(crate) enum State {
     Muted,
     Live,
     Outside,
+    Ended,
 }
 
 impl State {
@@ -77,6 +86,7 @@ impl State {
             x if x == Self::Muted as u8 => Self::Muted,
             x if x == Self::Live as u8 => Self::Live,
             x if x == Self::Outside as u8 => Self::Outside,
+            x if x == Self::Ended as u8 => Self::Ended,
             _ => Self::Unknown,
         }
     }
@@ -102,8 +112,12 @@ impl Call {
         match a.label {
             Some(Label::Muted) => State::Muted,
             Some(Label::Live) => State::Live,
-            None if !self.seen && (!running || (!a.failed && !b.failed && c == Some(false))) => {
-                State::Outside
+            None if !running || (!a.failed && !b.failed && c == Some(false)) => {
+                if self.seen {
+                    State::Ended
+                } else {
+                    State::Outside
+                }
             }
             _ => State::Unknown,
         }
@@ -113,6 +127,28 @@ impl Call {
 // The maximum time we will hold audio waiting for the second reading, and the
 // maximum span of a usable bracket, both on the WASAPI 100 ns clock.
 pub(crate) const LIMIT: u64 = 4_500_000;
+
+#[derive(Default)]
+pub(crate) struct Endpoints {
+    // Older endpoints precede endpoints first seen active on a later poll.
+    active: Vec<String>,
+}
+
+impl Endpoints {
+    pub fn choose(&mut self, mut observed: Vec<String>, current: Option<&str>) -> Option<&str> {
+        self.active.retain(|id| observed.contains(id));
+        observed.retain(|id| !self.active.contains(id));
+        self.active.extend(observed);
+        current
+            .and_then(|id| self.active.iter().find(|active| *active == id))
+            .or_else(|| self.active.last())
+            .map(String::as_str)
+    }
+}
+
+pub(crate) fn admit_timestamp(state: State, timestamp_error: bool) -> bool {
+    !timestamp_error || state == State::Outside
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Reading {
@@ -185,10 +221,33 @@ mod tests {
             Some(Label::Muted)
         );
         assert_eq!(
-            parse(Source::Tray, "Apps using your microphone\nMicrosoft Teams"),
-            Some(Label::Unknown)
+            parse(
+                Source::Tray,
+                "Microphone in use by:\nApps using your microphone:\nMicrosoft Teams"
+            ),
+            Some(Label::Presence)
         );
         assert_eq!(parse(Source::Tray, "Microphone in use: Zalo"), None);
+        assert_eq!(parse(Source::Tray, "Microsoft Teams - Busy"), None);
+        assert_eq!(
+            parse(
+                Source::Tray,
+                "Privacy Microphone in use by: | MeetingTranscriber-Desktop"
+            ),
+            None
+        );
+        assert_eq!(parse(Source::Tray, "Microphone Unmuted: Microsoft Teams | To toggle mute button, press Win+Alt+K. |  | Apps using your microphone: | MeetingTranscriber-Desktop | Microsoft Teams"), Some(Label::Live));
+        assert_eq!(parse(Source::Tray, "Microphone Muted: Microsoft Teams | To toggle mute button, press Win+Alt+K. |  | Apps using your microphone: | MeetingTranscriber-Desktop | Microsoft Teams"), Some(Label::Muted));
+        let mut call = Call::default();
+        let tray = signal(&[Label::Presence]);
+        assert_eq!(
+            call.sample(true, Signal::default(), tray, None),
+            State::Unknown
+        );
+        assert_eq!(
+            call.sample(true, signal(&[Label::Live]), tray, None),
+            State::Live
+        );
     }
 
     #[test]
@@ -206,14 +265,14 @@ mod tests {
             (&[], &[Muted], true, State::Muted), // share gap in A
             (&[], &[], true, Unknown),
             (&[Muted], &[Muted], false, State::Muted),
-            (&[], &[], false, Unknown), // left while muted
+            (&[], &[], false, State::Ended), // left while muted
             (&[Live], &[Live], true, State::Live),
         ] {
             assert_eq!(call.sample(true, signal(a), signal(b), Some(c)), expected);
         }
         assert_eq!(
             call.sample(false, signal(&[]), signal(&[]), Some(false)),
-            Unknown
+            State::Ended
         );
     }
 
@@ -231,6 +290,34 @@ mod tests {
         assert_eq!(call.sample(true, none, none, Some(false)), State::Outside);
         assert_eq!(call.sample(false, error, error, None), State::Outside);
         assert_eq!(call.sample(true, none, none, Some(true)), State::Unknown);
+    }
+
+    #[test]
+    fn keeps_join_endpoint_in_run2_until_only_the_array_remains_and_follows_changes() {
+        let mut endpoints = Endpoints::default();
+        let mut pick = |ids: &[&str], current| {
+            endpoints
+                .choose(ids.iter().map(|id| (*id).to_owned()).collect(), current)
+                .map(str::to_owned)
+        };
+        assert_eq!(pick(&["jack"], None).as_deref(), Some("jack")); // 41.690
+        assert_eq!(
+            pick(&["jack", "array"], Some("jack")).as_deref(),
+            Some("jack")
+        ); // 44.171
+        assert_eq!(pick(&["array", "jack"], None).as_deref(), Some("array")); // latest active
+        assert_eq!(pick(&["array"], Some("jack")).as_deref(), Some("array")); // 53.320
+        assert_eq!(pick(&["usb"], Some("array")).as_deref(), Some("usb"));
+        assert_eq!(pick(&[], Some("usb")), None); // left
+    }
+
+    #[test]
+    fn invalid_timestamp_is_never_admitted_during_or_after_a_call() {
+        assert!(admit_timestamp(State::Outside, true));
+        for state in [State::Live, State::Muted, State::Unknown, State::Ended] {
+            assert!(!admit_timestamp(state, true));
+        }
+        assert!(admit_timestamp(State::Live, false));
     }
 
     #[test]

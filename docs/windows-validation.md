@@ -39,9 +39,9 @@ Get-ChildItem -LiteralPath $dir -Filter *.m4a | Where-Object FullName -NotIn $be
    Restart twice within the same minute to verify exclusive naming. Reopen the
    app and check the preference was remembered.
 3. Verify exactly one new `.m4a` includes both distinct markers, including a
-   simultaneous section without audible clipping. In a test Teams call, mute
-   yourself in Teams and repeat the local marker. It must still appear as
-   `Tôi:` and in the recording, as the pre-start hint explains. Verify there
+   simultaneous section without audible clipping. In a Teams Desktop call, mute
+   yourself and repeat the local marker. It must appear neither as `Tôi:` nor
+   in the recording; the loopback marker must still be audible. Verify there
    is no separate microphone control, and **Dừng** spans the full action row.
    Repeat using a different device format (e.g. Bluetooth) and compare alignment
    again after 30 minutes. Suspend and resume during another run; confirm both
@@ -77,7 +77,10 @@ Get-ChildItem -LiteralPath $dir -Filter *.m4a | Where-Object FullName -NotIn $be
 4. Repeat while Teams is minimized and during screen sharing (including starting and stopping the share). Close the main Teams window mid-call, if it can be closed without leaving; test with the taskbar in overflow if available. If no recognized mute indicator is readable while Teams still owns a capture session, the card should report the unreadable state and withhold the mic. Repeat with Teams in a non-English UI; only English labels are recognized.
 5. Leave while muted. Say a distinct phrase after leaving; it must not be recorded or transcribed. Rejoin and unmute; only then should the mic resume. Stop while muted or unreadable; the application should stop without waiting for the accessibility provider.
 
-Call presence uses the Teams mic button, Teams' taskbar microphone indicator, and active WASAPI capture sessions owned by `ms-teams.exe` on all active capture endpoints (not this app's capture session). The Consent Store is not used. If the process is running, absence requires three successful negative observations; a failed read does not prove absence. Once a call is observed, absence does not reopen the microphone. These are sampled readings: a complete toggle between observations can be missed, and the two UI sources were observed about 200 ms apart. Absolute click-to-read latency, overflow, non-English UI and closing the main Teams window were not established by the probe.
+6. Set the Windows communications mic to a different endpoint from the mic selected in Teams. Start with **Lưu bản ghi âm** on and verify the running card names the Teams microphone and both voice markers are present. Change the input device in Teams mid-call. Verify the name changes, only the mic is silent while switching, voice resumes on the new endpoint, and no interruption banner appears on a healthy switch. To diagnose unexpected interruptions, set `MEETING_TRANSCRIBER_METRICS` to a new filename and retain the speaker/mic gap reason and timestamp.
+7. At 144 DPI, run, stop, and save a recording at the minimum window width. Verify the entire green saved banner is visible, including the last line.
+
+Call presence uses the Teams Desktop mic button, Windows' taskbar microphone indicator, and active WASAPI capture sessions owned by Teams Desktop processes or their descendants (excluding Meeting Transcriber's own session). The Consent Store and browser calls are out of scope. If Teams Desktop is running, an absence reading requires all three sources to succeed and be negative in the same poll. After a call is seen, absence does not reopen the microphone. A full mute/unmute cycle between polls may be missed; the two UI sources were observed about 200 ms apart. Absolute click-to-read latency, overflow, non-English UI and closing the main Teams window were not established by the probe.
 
 ### Subtitle resize and capture startup
 - **ChatFixture, no audio:** Run `typical` as above; do not click **Bắt đầu**. Open **Phụ đề tách rời**; close with X, reopen immediately, close with the toggle, and repeat. Press Ctrl+Plus/Minus/0 with subtitles open and closed. Switch to **Tệp** while subtitles are open; they should close. Return to **Trực tiếp** and reopen them. Shrink the subtitle window and let the fixture partial grow; expect whole visible lines with the newest tail at the bottom. While the subtitle text is unchanged, drag the detached window narrower and wider: expect a complete repaint without waiting for another caption. Minimize the main window, change Windows text size in Accessibility settings (or send `WM_SETTINGCHANGE`, `0x001A`, to the minimized main window), then restore; expect intact wrapping and usable scrolling. Restore the previous Windows text size after the test.

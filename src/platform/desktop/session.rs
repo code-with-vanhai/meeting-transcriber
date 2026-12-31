@@ -155,7 +155,7 @@ impl Ui {
                     latest = Some(update.partial);
                 }
                 Event::Recording(update) if !file => self.recording_event(update),
-                Event::MicStarted if !file => self.mic_started(),
+                Event::MicDevice(name) if !file => self.mic_device(name),
                 Event::Finished(cues, result, stopped) => {
                     self.settle(&cues);
                     self.finish(result, stopped);

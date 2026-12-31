@@ -41,6 +41,17 @@ fn mix_preserves_solo_level_and_limits_overlap_without_wrap() {
 }
 
 #[test]
+fn mixer_does_not_overwrite_mic_waiting_550_ms_for_the_gate() {
+    let (mut speaker, mut mic, mut mixer) = mixer();
+    speaker.packet(at(0), &[800; 8]);
+    let mut block = [0; 8];
+    assert_eq!(mixer.poll(ORIGIN + 5_500_000, &mut block), Some(0));
+    mic.packet(at(0), &[1600; 8]);
+    assert_eq!(mixer.poll(ORIGIN + 5_500_000, &mut block), Some(8));
+    assert_eq!(block, [2400; 8]);
+}
+
+#[test]
 fn missing_mic_does_not_delay_or_truncate_speaker() {
     let (mut speaker, mic, mut mixer) = mixer();
     drop(mic);

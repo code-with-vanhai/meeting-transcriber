@@ -121,7 +121,7 @@ impl Ui {
                 let label_top = y + dip(3);
                 let label_height = text_line + dip(3);
                 let hint_top = label_top + label_height + dip(2);
-                let hint_height = 2 * text_line;
+                let hint_height = if self.record_on { 3 } else { 2 } * text_line;
                 let height = (hint_top - y + hint_height + dip(4)).max(dip(50));
                 status_card = Some(RECT {
                     left: margin,
@@ -183,6 +183,8 @@ impl Ui {
                 let actions_height = if actions > 0 { row + gap } else { 0 };
                 let paragraph = if progress_status {
                     line
+                } else if self.banner.kind == Kind::Success {
+                    3 * line.max(self.run_line_height)
                 } else {
                     (available - actions_height - gap).clamp(2 * line, 3 * line)
                 };

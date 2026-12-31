@@ -31,7 +31,7 @@ use windows::{
 };
 
 use super::{now, sessions, Apartment};
-use crate::core::teams_mic::{parse, Call, Reading, Signal, Source, State, LIMIT};
+use crate::core::teams_mic::{parse, Call, Endpoints, Reading, Signal, Source, State, LIMIT};
 
 const PERIOD: Duration = Duration::from_millis(100);
 const HISTORY: usize = 32;
@@ -48,7 +48,14 @@ impl Drop for Lease {
 #[derive(Default)]
 struct Shared {
     stop: AtomicBool,
-    readings: Mutex<VecDeque<Reading>>,
+    snapshot: Mutex<Snapshot>,
+}
+
+#[derive(Default)]
+pub(in crate::platform) struct Snapshot {
+    pub route: Option<Arc<str>>,
+    pub generation: u64,
+    pub readings: VecDeque<Reading>,
 }
 
 pub(in crate::platform) struct Monitor(Arc<Shared>);
@@ -74,10 +81,12 @@ impl Monitor {
         Self(shared)
     }
 
-    pub(in crate::platform) fn read(&self, into: &mut VecDeque<Reading>) {
-        if let Ok(readings) = self.0.readings.try_lock() {
-            into.clear();
-            into.extend(readings.iter().copied());
+    pub(in crate::platform) fn read(&self, into: &mut Snapshot) {
+        if let Ok(snapshot) = self.0.snapshot.try_lock() {
+            into.route.clone_from(&snapshot.route);
+            into.generation = snapshot.generation;
+            into.readings.clear();
+            into.readings.extend(snapshot.readings.iter().copied());
         }
     }
 }
@@ -95,26 +104,38 @@ fn poll(shared: &Shared) {
     let mut call = Call::default();
     let mut uia = None;
     let mut enumerator = None;
+    let mut endpoints = Endpoints::default();
+    let mut current: Option<Arc<str>> = None;
     while !shared.stop.load(Relaxed) {
         let tick = Instant::now();
         let Ok(start) = now() else { return };
-        let state = match sessions::new_teams_pids() {
+        let mut observed = None;
+        let state = match sessions::teams_pids() {
             Ok(pids) if pids.is_empty() => {
                 call.sample(false, Signal::default(), Signal::default(), Some(false))
             }
             Ok(pids) => {
-                let c = enumerator
+                let capture = enumerator
                     .get_or_insert_with(super::enumerator)
                     .as_ref()
                     .ok()
                     .and_then(|enumerator| sessions::teams_capturing(enumerator, &pids));
-                // Retry transient COM activation failures on the next observation.
-                if c.is_none() {
-                    enumerator = None;
-                }
-                if c == Some(true) {
-                    call.observe();
-                }
+                let c = match capture {
+                    Some((ids, complete)) => {
+                        let active = !ids.is_empty();
+                        if active {
+                            call.observe();
+                        }
+                        if complete {
+                            observed = Some(ids);
+                        }
+                        (active || complete).then_some(active)
+                    }
+                    None => {
+                        enumerator = None;
+                        None
+                    }
+                };
                 let (a, b) = match uia.get_or_insert_with(Automation::new) {
                     Ok(uia) => uia.read(&pids, &mut call),
                     Err(_) => {
@@ -126,20 +147,51 @@ fn poll(shared: &Shared) {
             }
             Err(_) => State::Unknown,
         };
-        let Ok(end) = now() else { return };
-        if let Ok(mut readings) = shared.readings.lock() {
-            if readings.len() == HISTORY {
-                readings.pop_front();
+        let mut default = None;
+        if state == State::Outside {
+            endpoints.choose(Vec::new(), None);
+            default = enumerator
+                .get_or_insert_with(super::enumerator)
+                .as_ref()
+                .ok()
+                .and_then(|enumerator| {
+                    use windows::Win32::Media::Audio::{eCapture, eCommunications};
+                    // SAFETY: The enumerator is local to the initialized COM thread.
+                    let endpoint =
+                        unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) }
+                            .ok()?;
+                    super::device_id(&endpoint).ok()
+                });
+            if default.is_none() {
+                enumerator = None;
             }
-            readings.push_back(Reading {
-                start,
-                end,
-                state: if end.saturating_sub(start) > LIMIT {
-                    State::Unknown
-                } else {
-                    state
-                },
-            });
+        }
+        let route = if state == State::Outside {
+            default.as_deref()
+        } else {
+            observed.and_then(|ids| endpoints.choose(ids, current.as_deref()))
+        };
+        if route != current.as_deref() {
+            current = route.map(Arc::from);
+        }
+        let Ok(end) = now() else { return };
+        let state = if end.saturating_sub(start) > LIMIT
+            || (current.is_none() && matches!(state, State::Live | State::Outside))
+        {
+            State::Unknown
+        } else {
+            state
+        };
+        if let Ok(mut snapshot) = shared.snapshot.lock() {
+            if snapshot.route != current {
+                snapshot.route.clone_from(&current);
+                snapshot.generation += 1;
+                snapshot.readings.clear();
+            }
+            if snapshot.readings.len() == HISTORY {
+                snapshot.readings.pop_front();
+            }
+            snapshot.readings.push_back(Reading { start, end, state });
         }
         thread::sleep(PERIOD.saturating_sub(tick.elapsed()));
     }

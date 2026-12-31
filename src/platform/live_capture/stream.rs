@@ -40,44 +40,53 @@ impl Drop for Event {
     }
 }
 
-pub(super) fn capture<T>(
-    id: Option<&str>,
+pub(in crate::platform) enum Source<'a> {
+    Speaker(&'a str),
+    Mic(&'a str),
+}
+
+pub(in crate::platform) enum CaptureEvent<'a> {
+    Started(Option<String>),
+    Tick,
+    Packet {
+        time: u64,
+        samples: &'a [i16],
+        lost: bool,
+        timestamp_error: bool,
+    },
+}
+
+/// Callbacks return false to close this stream without stopping the live session.
+pub(in crate::platform) fn capture(
+    source: Source<'_>,
     stop: &AtomicBool,
-    on_started: impl FnOnce() -> T,
-    mut on_packet: impl FnMut(&mut T, u64, &[i16], bool) -> io::Result<()>,
-    on_end: impl FnOnce(T) -> io::Result<()>,
+    mut event: impl FnMut(CaptureEvent<'_>) -> io::Result<bool>,
 ) -> io::Result<()> {
     let _apartment = Apartment::enter()?;
     let enumerator = super::enumerator().map_err(io::Error::other)?;
-    let (endpoint, id, flow, roles) = match id {
-        Some(id) => {
-            let wide = super::wide(id)?;
-            // SAFETY: The enumerator is live on this COM thread; the identifier is a valid string.
-            let endpoint = unsafe { enumerator.GetDevice(&wide) }.map_err(|error| {
-                if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) {
-                    io::Error::new(io::ErrorKind::NotFound, "output device not found")
-                } else {
-                    io::Error::other(error)
-                }
-            })?;
+    let (id, flow, roles) = match source {
+        Source::Speaker(id) => {
             let roles = [eConsole, eCommunications]
                 .into_iter()
                 .zip([notify::CONSOLE, notify::COMMUNICATIONS])
                 .filter(|(role, _)| default_id(&enumerator, *role).is_some_and(|d| d == id))
                 .fold(0, |roles, (_, bit)| roles | bit);
-            (endpoint, id.to_owned(), eRender, roles)
+            (id, eRender, roles)
         }
-        None => {
-            // SAFETY: The enumerator is live on this COM thread.
-            let endpoint = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) }
-                .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))?;
-            let id = super::device_id(&endpoint).map_err(io::Error::other)?;
-            (endpoint, id, eCapture, notify::COMMUNICATIONS)
-        }
+        Source::Mic(id) => (id, eCapture, 0),
     };
+    let wide = super::wide(id)?;
+    // SAFETY: The enumerator is live on this COM thread; the identifier is a valid string.
+    let endpoint = unsafe { enumerator.GetDevice(&wide) }.map_err(|error| {
+        if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) {
+            io::Error::new(io::ErrorKind::NotFound, "audio device not found")
+        } else {
+            io::Error::other(error)
+        }
+    })?;
     let shared = Arc::new(Shared {
         state: Default::default(),
-        id,
+        id: id.to_owned(),
         roles,
         flow,
     });
@@ -119,17 +128,21 @@ pub(super) fn capture<T>(
     }
     // SAFETY: Client, event and capture service are initialized and alive.
     unsafe { client.Start() }.map_err(stream_error)?;
-    let mut state = on_started();
-    let outcome = run(
-        &stream,
-        ready.0,
-        stop,
-        &shared,
-        &mut |time, samples, lost| on_packet(&mut state, time, samples, lost),
-    );
+    let name = if speaker {
+        None
+    } else {
+        Some(super::devices::friendly_name(&endpoint).unwrap_or_else(|| id.to_owned()))
+    };
+    let outcome = event(CaptureEvent::Started(name)).and_then(|run_stream| {
+        if run_stream {
+            run(&stream, ready.0, stop, &shared, &mut event)
+        } else {
+            Ok(())
+        }
+    });
     // SAFETY: Start succeeded and no capture buffer remains checked out.
     let stopped = unsafe { client.Stop() }.map_err(stream_error);
-    outcome.and(stopped).and(on_end(state))
+    outcome.and(stopped)
 }
 
 fn default_id(enumerator: &IMMDeviceEnumerator, role: ERole) -> Option<String> {
@@ -143,15 +156,15 @@ fn run(
     ready: HANDLE,
     stop: &AtomicBool,
     shared: &Shared,
-    on_packet: &mut impl FnMut(u64, &[i16], bool) -> io::Result<()>,
+    event: &mut impl FnMut(CaptureEvent<'_>) -> io::Result<bool>,
 ) -> io::Result<()> {
     let mut samples = Vec::new();
     let mut previous = (0, false);
     loop {
-        shared.lost()?;
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || !event(CaptureEvent::Tick)? {
             return Ok(());
         }
+        shared.lost()?;
         // SAFETY: The wait uses the single valid event handle owned for the whole call.
         let state = unsafe { WaitForSingleObject(ready, WAIT.as_millis() as u32) };
         if state == WAIT_FAILED {
@@ -159,7 +172,7 @@ fn run(
         }
         // Also poll on timeout so an endpoint that stops signaling cannot hide invalidation.
         if state.0 == 0 || state == WAIT_TIMEOUT {
-            drain(stream, &mut samples, &mut previous, on_packet)?;
+            drain(stream, &mut samples, &mut previous, event)?;
         }
     }
 }
@@ -169,7 +182,7 @@ fn drain(
     stream: &IAudioCaptureClient,
     samples: &mut Vec<i16>,
     previous: &mut (u64, bool),
-    on_packet: &mut impl FnMut(u64, &[i16], bool) -> io::Result<()>,
+    event: &mut impl FnMut(CaptureEvent<'_>) -> io::Result<bool>,
 ) -> io::Result<()> {
     loop {
         // SAFETY: This is the single capture consumer and no packet is checked out.
@@ -210,7 +223,8 @@ fn drain(
         let duration = frames as u64 * SAMPLE_TICKS;
         // Trust a valid device QPC rather than chaining nominal frame durations:
         // a faster device clock would otherwise move that source progressively late.
-        let start = if has(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) {
+        let timestamp_error = has(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR);
+        let start = if timestamp_error {
             super::now()?.saturating_sub(duration).max(previous.0)
         } else {
             qpc
@@ -221,11 +235,17 @@ fn drain(
             start.saturating_sub(previous.0),
             previous.1,
             audible,
-            has(AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)
-                && !has(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR),
+            has(AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) && !timestamp_error,
         );
         *previous = (start + duration, audible);
-        on_packet(start, samples, lost)?;
+        if !event(CaptureEvent::Packet {
+            time: start,
+            samples,
+            lost,
+            timestamp_error,
+        })? {
+            return Ok(());
+        }
     }
 }
 

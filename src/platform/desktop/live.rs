@@ -19,7 +19,8 @@ pub(super) struct Live {
     saved_audio: Option<PathBuf>,
     recording_error: Option<String>,
     mic_warning: Option<String>,
-    mic_active: bool,
+    mic_name: Option<String>,
+    clock_mic_state: u8,
     recording_gap: bool,
     pub(super) model_missing: bool,
 }
@@ -205,7 +206,8 @@ impl Ui {
         self.live.recording_error = None;
         self.live.recording_gap = false;
         self.live.mic_warning = None;
-        self.live.mic_active = false;
+        self.live.mic_name = None;
+        self.live.clock_mic_state = 0;
         self.live.anchor = None;
         self.live.lost_banner = None;
         self.live.headphones_dismissed = false;
@@ -216,8 +218,11 @@ impl Ui {
         self.live_show_banner();
     }
 
-    pub(super) fn mic_started(&mut self) {
-        self.live.mic_active = true;
+    pub(super) fn mic_device(&mut self, name: Option<String>) {
+        if name.is_some() {
+            self.live.mic_warning = None;
+        }
+        self.live.mic_name = name;
         self.live_show_banner();
     }
 
@@ -240,7 +245,7 @@ impl Ui {
                 self.chat_mark("Bản ghi âm dừng lúc");
             }
             recording::Update::MicUnavailable(warning) => {
-                self.live.mic_active = false;
+                self.live.mic_name = None;
                 self.live.mic_warning = Some(warning);
                 self.partial[1] = None;
                 self.chat_mark("Mất micro lúc");
@@ -322,21 +327,17 @@ impl Ui {
 
     /// REC clock in the source row; runs from the 100 ms UI timer.
     pub(super) fn live_clock(&mut self) {
-        if !self
-            .job
-            .as_ref()
-            .is_some_and(|j| matches!(j.mode, Mode::Live { .. }))
-        {
-            return;
-        }
-        let Some(elapsed) = self.live_elapsed_ms() else {
+        let Some(job) = &self.job else { return };
+        let Mode::Live { updates } = &job.mode else {
             return;
         };
-        let second = elapsed / 1000;
-        if self.live.clock_second == Some(second) {
+        let mic_state = updates.mic_state.load(Ordering::Relaxed);
+        let second = self.live_elapsed_ms().map(|elapsed| elapsed / 1000);
+        if self.live.clock_second == second && self.live.clock_mic_state == mic_state {
             return;
         }
-        self.live.clock_second = Some(second);
+        self.live.clock_second = second;
+        self.live.clock_mic_state = mic_state;
         self.live_card();
     }
 
@@ -362,25 +363,47 @@ impl Ui {
             self.run_label,
             &format!("{action}  {}    {device} · {language}", clock(elapsed)),
         );
-        let hint = if job.stop.load(Ordering::Relaxed) {
+        use crate::core::teams_mic::State;
+        let state = State::from_status(updates.mic_state.load(Ordering::Relaxed));
+        let mic_open = self.live.mic_name.is_some();
+        let allowed = mic_open && matches!(state, State::Live | State::Outside);
+        let withheld = if self.record_on && self.live.mic_warning.is_none() {
+            match state {
+                State::Muted => Some("Micro Teams đang tắt; không ghi giọng của bạn."),
+                State::Ended => Some("Đã rời cuộc gọi Teams; không ghi giọng của bạn."),
+                State::Unknown if self.live.anchor.is_some() => {
+                    Some("Không đọc được trạng thái micro Teams; không ghi giọng của bạn.")
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let stopping = job.stop.load(Ordering::Relaxed);
+        let error = self.live.recording_error.is_some();
+        let hint = if stopping {
             "Đang dừng… giữ phần đã chép."
-        } else if self.live.recording_error.is_some() {
-            crate::core::recording_status::failure_hint(
-                self.live.saved_audio.is_some(),
-                self.live.mic_active,
-            )
+        } else if error {
+            if withheld.is_some() {
+                if self.live.saved_audio.is_some() {
+                    crate::core::recording_status::PARTIAL
+                } else {
+                    "Không lưu được bản ghi âm."
+                }
+            } else {
+                crate::core::recording_status::failure_hint(
+                    self.live.saved_audio.is_some(),
+                    allowed,
+                )
+            }
         } else if !self.record_on {
             "Không lưu bản ghi âm."
-        } else if self.live.mic_active {
-            use crate::core::teams_mic::State;
-            match State::from_status(updates.mic_state.load(Ordering::Relaxed)) {
-                State::Muted => "Micro Teams đang tắt; không ghi giọng của bạn.",
-                State::Unknown => "Không đọc được trạng thái micro Teams; không ghi giọng của bạn.",
-                State::Live | State::Outside if self.live.recording => {
-                    "Đang lưu bản ghi âm, gồm micro của bạn."
-                }
-                State::Live | State::Outside => "Đang chép cả micro của bạn.",
-            }
+        } else if let Some(withheld) = withheld {
+            withheld
+        } else if allowed && self.live.recording {
+            "Đang lưu bản ghi âm, gồm micro của bạn."
+        } else if allowed {
+            "Đang chép cả micro của bạn."
         } else if self.live.recording {
             "Đang ghi âm thanh máy tính."
         } else if self.live.anchor.is_none() {
@@ -388,7 +411,20 @@ impl Ui {
         } else {
             "Đang chép âm thanh máy tính."
         };
-        set(self.run_hint, hint);
+        if stopping {
+            set(self.run_hint, hint);
+        } else {
+            let mut display = hint.to_owned();
+            if let Some(withheld) = withheld.filter(|_| error) {
+                display.push('\n');
+                display.push_str(withheld);
+            }
+            if let Some(name) = &self.live.mic_name {
+                display.push_str("\nMicro: ");
+                display.push_str(name);
+            }
+            set(self.run_hint, &display);
+        }
         COLORS.with(|c| {
             c.borrow_mut().insert(
                 self.run_dot.0 as usize,

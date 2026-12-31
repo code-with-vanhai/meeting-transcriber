@@ -17,15 +17,19 @@ use super::{load, Event, LiveUpdates};
 use crate::{
     core::{
         live_delivery::{capture_result, drain_tail, preserve_tail, stop_microphone, Update},
-        live_time::{AudioBudget, Timeline, TICKS_PER_SAMPLE},
+        live_time::{AudioBudget, Timeline, MIC_SILENCE_GUARD, SILENCE_GUARD, TICKS_PER_SAMPLE},
         recording::{Input, Request},
-        teams_mic::{bracket, Reading, State, LIMIT},
+        teams_mic::{admit_timestamp, bracket, State, LIMIT},
         Cue,
     },
     platform::{
         asr::{self, Language},
         asr_turn::Recognizer,
-        live_capture::{self, teams::Monitor},
+        live_capture::{
+            self,
+            teams::{Monitor, Snapshot},
+            CaptureEvent, Source,
+        },
     },
 };
 
@@ -48,12 +52,13 @@ struct Packet {
     samples: Vec<i16>,
     discontinuity: bool,
     withheld: bool,
+    timestamp_error: bool,
 }
 
 struct MicGate<'a> {
     monitor: Monitor,
     status: &'a AtomicU8,
-    readings: VecDeque<Reading>,
+    snapshot: Snapshot,
     pending: VecDeque<Packet>,
 }
 
@@ -62,7 +67,7 @@ impl<'a> MicGate<'a> {
         Self {
             monitor: Monitor::start(),
             status,
-            readings: VecDeque::new(),
+            snapshot: Snapshot::default(),
             pending: VecDeque::new(),
         }
     }
@@ -70,22 +75,38 @@ impl<'a> MicGate<'a> {
     fn release(
         &mut self,
         now: u64,
+        generation: u64,
         ending: bool,
         mut emit: impl FnMut(Packet) -> io::Result<()>,
-    ) -> io::Result<()> {
-        self.monitor.read(&mut self.readings);
+    ) -> io::Result<bool> {
+        self.monitor.read(&mut self.snapshot);
+        let changed = self.snapshot.generation != generation;
         let state = self
+            .snapshot
             .readings
             .back()
             .filter(|last| now.saturating_sub(last.end) < LIMIT)
             .map_or(State::Unknown, |last| last.state);
-        self.status.store(state as u8, Relaxed);
+        let display = if changed && matches!(state, State::Live | State::Outside) {
+            State::Unknown
+        } else {
+            state
+        };
+        self.status.store(display as u8, Relaxed);
         while let Some(packet) = self.pending.front() {
             let end = packet
                 .time
                 .saturating_add(packet.samples.len() as u64 * TICKS_PER_SAMPLE);
-            let decision = bracket(self.readings.iter().copied(), packet.time, end, now);
-            // Bound both time and packet count, even if timestamps are discontinuous.
+            let decision = if changed || !admit_timestamp(state, packet.timestamp_error) {
+                Some(false)
+            } else {
+                bracket(
+                    self.snapshot.readings.iter().copied(),
+                    packet.time,
+                    end,
+                    now,
+                )
+            };
             if decision.is_none() && !ending && self.pending.len() < 128 {
                 break;
             }
@@ -98,8 +119,105 @@ impl<'a> MicGate<'a> {
             }
             emit(packet)?;
         }
-        Ok(())
+        Ok(changed)
     }
+}
+
+fn capture_mic(
+    mut gate: MicGate<'_>,
+    stop: &AtomicBool,
+    tx: &SyncSender<Event>,
+    mut emit: impl FnMut(Packet) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut device_open = false;
+    let mut failed_at = None;
+    let mut warned = false;
+    while !stop.load(Relaxed) {
+        let now = live_capture::now()?;
+        let generation = gate.snapshot.generation;
+        gate.release(now, generation, false, &mut emit)?;
+        let generation = gate.snapshot.generation;
+        let route = gate.snapshot.route.clone().filter(|_| {
+            gate.snapshot
+                .readings
+                .back()
+                .is_some_and(|read| now.saturating_sub(read.end) < LIMIT)
+        });
+        let Some(route) = route else {
+            thread::sleep(TICK);
+            continue;
+        };
+        let result = live_capture::capture(Source::Mic(&route), stop, |event| {
+            match event {
+                CaptureEvent::Started(name) => {
+                    let _ = tx.send(Event::MicDevice(name));
+                    device_open = true;
+                    warned = false;
+                }
+                CaptureEvent::Packet {
+                    time,
+                    samples,
+                    lost,
+                    timestamp_error,
+                } => {
+                    failed_at = None;
+                    gate.pending.push_back(Packet {
+                        time,
+                        samples: samples.to_vec(),
+                        discontinuity: lost,
+                        withheld: false,
+                        timestamp_error,
+                    });
+                }
+                CaptureEvent::Tick => {}
+            }
+            Ok(!gate.release(live_capture::now()?, generation, false, &mut emit)?)
+        });
+        let now = live_capture::now()?;
+        let switched = gate.release(now, generation, true, &mut emit)?;
+        if stop.load(Relaxed) {
+            return result;
+        }
+        if std::mem::take(&mut device_open) {
+            let _ = tx.send(Event::MicDevice(None));
+        }
+        // Finalize admitted speech before opening the new stream, even if it never delivers a packet.
+        emit(Packet {
+            time: now,
+            samples: Vec::new(),
+            discontinuity: false,
+            withheld: true,
+            timestamp_error: false,
+        })?;
+        if switched {
+            failed_at = None;
+        }
+        match result {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotConnected | io::ErrorKind::NotFound
+                ) =>
+            {
+                if !switched {
+                    let since = failed_at.get_or_insert_with(Instant::now);
+                    // Report sustained loss, but keep watching for a new endpoint.
+                    if !warned && since.elapsed() >= Duration::from_millis(400) {
+                        report_mic_loss(tx, &error);
+                        warned = true;
+                    }
+                    thread::sleep(TICK);
+                }
+            }
+            result => result?,
+        }
+    }
+    Ok(())
+}
+
+enum ChannelSource<'a> {
+    Speaker(&'a str),
+    Mic(MicGate<'a>, &'a SyncSender<Event>),
 }
 
 struct Channel<'scope> {
@@ -111,11 +229,10 @@ struct Channel<'scope> {
 impl<'scope> Channel<'scope> {
     fn start(
         scope: &'scope thread::Scope<'scope, '_>,
-        id: Option<&'scope str>,
+        source: ChannelSource<'scope>,
         stop: &'scope AtomicBool,
         queued: &'scope AudioBudget,
         wake: &'scope SyncSender<()>,
-        gate: Option<MicGate<'scope>>,
         on_started: impl FnOnce() -> Input + Send + 'scope,
     ) -> Self {
         let (send, inbox) = mpsc::sync_channel(QUEUE);
@@ -125,7 +242,9 @@ impl<'scope> Channel<'scope> {
                 if !queued.reserve(n) {
                     return Err(overload());
                 }
-                recording.packet(packet.time, &packet.samples);
+                if !packet.samples.is_empty() {
+                    recording.packet(packet.time, &packet.samples);
+                }
                 send.try_send(packet).map_err(|error| {
                     queued.release(n);
                     match error {
@@ -138,35 +257,44 @@ impl<'scope> Channel<'scope> {
                 let _ = wake.try_send(());
                 Ok(())
             };
-            let result = live_capture::capture(
-                id,
-                stop,
-                || (on_started(), gate),
-                |(recording, gate), time, samples, discontinuity| {
-                    let packet = Packet {
-                        time,
-                        samples: samples.to_vec(),
-                        discontinuity,
-                        withheld: false,
-                    };
-                    if let Some(gate) = gate {
-                        gate.pending.push_back(packet);
-                        gate.release(live_capture::now()?, false, |packet| {
-                            enqueue(recording, packet)
-                        })
-                    } else {
-                        enqueue(recording, packet)
-                    }
-                },
-                |(mut recording, gate)| {
-                    if let Some(mut gate) = gate {
-                        gate.release(live_capture::now()?, true, |packet| {
-                            enqueue(&mut recording, packet)
-                        })?;
-                    }
-                    Ok(())
-                },
-            );
+            let result = match source {
+                ChannelSource::Mic(gate, tx) => {
+                    let mut recording = on_started();
+                    capture_mic(gate, stop, tx, |packet| enqueue(&mut recording, packet))
+                }
+                ChannelSource::Speaker(id) => {
+                    let mut start = Some(on_started);
+                    let mut recording = Input::default();
+                    live_capture::capture(Source::Speaker(id), stop, |event| {
+                        match event {
+                            CaptureEvent::Started(_) => {
+                                if let Some(start) = start.take() {
+                                    recording = start();
+                                }
+                            }
+                            CaptureEvent::Packet {
+                                time,
+                                samples,
+                                lost,
+                                timestamp_error,
+                            } => {
+                                enqueue(
+                                    &mut recording,
+                                    Packet {
+                                        time,
+                                        samples: samples.to_vec(),
+                                        discontinuity: lost,
+                                        withheld: false,
+                                        timestamp_error,
+                                    },
+                                )?;
+                            }
+                            CaptureEvent::Tick => {}
+                        }
+                        Ok(true)
+                    })
+                }
+            };
             drop(send);
             let _ = wake.try_send(());
             result
@@ -239,6 +367,8 @@ struct Feed<'a> {
     packets: u64,
     gaps: u64,
     admitted: bool,
+    switched: bool,
+    last_gap: Option<(u64, &'static str)>,
 }
 
 impl<'a> Feed<'a> {
@@ -256,27 +386,43 @@ impl<'a> Feed<'a> {
             packets: 0,
             gaps: 0,
             admitted: false,
+            switched: false,
+            last_gap: None,
         }
     }
 
     fn packet(&mut self, packet: Packet) -> io::Result<()> {
-        let (pad, trim, gap) = self.time.align_packet(
+        if packet.withheld && std::mem::take(&mut self.admitted) {
+            self.flush()?;
+        }
+        if packet.samples.is_empty() {
+            self.switched = true;
+            return Ok(());
+        }
+        let lost = packet.discontinuity && self.packets != 0;
+        let (pad, trim, gap) = self.time.align_mic(
             packet.time,
             packet.samples.len(),
-            packet.discontinuity && self.packets != 0,
+            lost,
+            packet.withheld,
+            self.switched,
         );
-        self.gaps += u64::from(gap);
+        if gap {
+            self.gaps += 1;
+            self.last_gap = Some((
+                self.time.position_ms(packet.time),
+                if lost { "wasapi" } else { "timeline-overlap" },
+            ));
+        }
         if trim == packet.samples.len() {
             return Ok(());
         }
         self.packets += 1;
         if packet.withheld {
-            if std::mem::take(&mut self.admitted) {
-                self.flush()?;
-            }
             return self.silence(pad + (packet.samples.len() - trim) as u64);
         }
         self.admitted = true;
+        self.switched = false;
         self.silence(pad)?;
         self.mono.clear();
         self.mono.extend(
@@ -394,6 +540,17 @@ impl Metrics {
                 feed.gaps
             )?;
         }
+        for (channel, gap) in [
+            ("speaker", audio.last_gap),
+            ("mic", mic.and_then(|(_, feed)| feed.last_gap)),
+        ] {
+            if let Some((at, reason)) = gap {
+                write!(
+                    self.file,
+                    " {channel}_last_gap_ms={at} {channel}_last_gap_reason={reason}"
+                )?;
+            }
+        }
         writeln!(self.file)?;
         self.file.flush()
     }
@@ -443,11 +600,10 @@ fn recognize(
         let (speaker_started, wait_for_speaker) = mpsc::sync_channel(1);
         let speaker = Channel::start(
             scope,
-            Some(id),
+            ChannelSource::Speaker(id),
             stop,
             &speaker_queued,
             &wake,
-            None,
             move || {
                 if stop.load(Relaxed) {
                     return Input::default();
@@ -465,15 +621,11 @@ fn recognize(
         let mut microphone = mic_feed.as_ref().map(|_| {
             Channel::start(
                 scope,
-                None,
+                ChannelSource::Mic(MicGate::start(&updates.mic_state), tx),
                 stop,
                 &mic_queued,
                 &wake,
-                Some(MicGate::start(&updates.mic_state)),
-                move || {
-                    let _ = tx.send(Event::MicStarted);
-                    mic_input
-                },
+                move || mic_input,
             )
         });
         let mut live = Live {
@@ -508,8 +660,11 @@ fn recognize(
                     speaker.accept(&mut speaker_feed, packet)?;
                 }
                 Err(TryRecvError::Empty) => {
-                    speaker_feed
-                        .silence(speaker_feed.time.padding_for_idle(live_capture::now()?))?;
+                    speaker_feed.silence(
+                        speaker_feed
+                            .time
+                            .padding_for_idle(live_capture::now()?, SILENCE_GUARD),
+                    )?;
                 }
                 Err(TryRecvError::Disconnected) => {
                     ended = true;
@@ -555,7 +710,10 @@ fn recognize(
                             channel.accept(feed, packet)?;
                         }
                         Err(TryRecvError::Empty) => {
-                            feed.silence(feed.time.padding_for_idle(live_capture::now()?))?;
+                            feed.silence(
+                                feed.time
+                                    .padding_for_idle(live_capture::now()?, MIC_SILENCE_GUARD),
+                            )?;
                             break;
                         }
                         Err(TryRecvError::Disconnected) => break,

@@ -33,6 +33,7 @@ impl AudioBudget {
 
 pub(crate) const TICKS_PER_SAMPLE: u64 = 625; // 16 kHz on the WASAPI 100 ns clock.
 pub(crate) const SILENCE_GUARD: u64 = 5_000_000; // Leave 500 ms for a packet still in flight.
+pub(crate) const MIC_SILENCE_GUARD: u64 = 8_000_000; // 450 ms gate, plus stream and consumer cadence.
 const TIMESTAMP_JITTER: u64 = 32; // 2 ms; keep samples rather than trimming them.
 const DRIFT_TRIM: u64 = 64; // Up to 4 ms of overlap can be clock drift.
 
@@ -67,13 +68,30 @@ impl Timeline {
         (0, trim, lost || overlap > DRIFT_TRIM || trim == len)
     }
 
-    pub(crate) fn padding_for_idle(&self, now: u64) -> u64 {
-        self.sample_at(now.saturating_sub(SILENCE_GUARD))
+    pub(crate) fn padding_for_idle(&self, now: u64, guard: u64) -> u64 {
+        self.sample_at(now.saturating_sub(guard))
             .saturating_sub(self.fed)
     }
 
     pub(crate) fn advance(&mut self, samples: u64) {
         self.fed += samples;
+    }
+
+    pub(crate) fn align_mic(
+        &self,
+        time: u64,
+        len: usize,
+        lost: bool,
+        withheld: bool,
+        switched: bool,
+    ) -> (u64, usize, bool) {
+        let (pad, trim, gap) = self.align_packet(time, len, lost);
+        (pad, trim, !withheld && (lost || (!switched && gap)))
+    }
+
+    #[cfg(all(windows, feature = "desktop"))]
+    pub(crate) fn position_ms(&self, time: u64) -> u64 {
+        self.sample_at(time) / 16
     }
 
     pub(crate) fn fed_ms(&self) -> u64 {
@@ -83,7 +101,7 @@ impl Timeline {
 
 #[cfg(test)]
 mod tests {
-    use super::{confirmed_gap, AudioBudget, Timeline};
+    use super::{confirmed_gap, AudioBudget, Timeline, MIC_SILENCE_GUARD, SILENCE_GUARD};
 
     #[test]
     fn backlog_survives_short_stall_then_rejects_only_excess_audio() {
@@ -121,8 +139,11 @@ mod tests {
             mic.align_packet(origin + 400_000, 160, false),
             (640, 0, false)
         );
-        assert_eq!(speaker.padding_for_idle(origin + 2_900_000), 0);
-        let pad = speaker.padding_for_idle(origin + 7_000_000);
+        assert_eq!(
+            speaker.padding_for_idle(origin + 2_900_000, SILENCE_GUARD),
+            0
+        );
+        let pad = speaker.padding_for_idle(origin + 7_000_000, SILENCE_GUARD);
         assert_eq!(pad, 3200);
         speaker.advance(pad);
         assert_eq!(speaker.fed_ms(), 200);
@@ -133,14 +154,34 @@ mod tests {
     }
 
     #[test]
-    fn packet_delayed_350_ms_does_not_overlap_synthetic_silence() {
+    fn mic_guard_preserves_delayed_packets_at_their_original_offsets() {
         let origin = 10_000_000;
         let mut mic = Timeline::new(origin);
         let now = origin + 20_000_000;
-        mic.advance(mic.padding_for_idle(now));
+        mic.advance(mic.padding_for_idle(now, MIC_SILENCE_GUARD));
+        for delay in [480, 550] {
+            assert_eq!(
+                mic.align_mic(now - delay * 10_000, 160, false, false, false),
+                ((800 - delay) * 16, 0, false)
+            );
+        }
+    }
+
+    #[test]
+    fn fully_trimmed_withheld_or_switch_overlap_is_not_a_gap() {
+        let mut mic = Timeline::new(0);
+        mic.advance(3200);
         assert_eq!(
-            mic.align_packet(now - 3_500_000, 160, false),
-            (2400, 0, false)
+            mic.align_mic(1_900_000, 160, false, true, false),
+            (0, 160, false)
+        );
+        assert_eq!(
+            mic.align_mic(1_950_000, 160, false, false, true),
+            (0, 80, false)
+        );
+        assert_eq!(
+            mic.align_mic(1_950_000, 160, true, false, true),
+            (0, 80, true)
         );
     }
 

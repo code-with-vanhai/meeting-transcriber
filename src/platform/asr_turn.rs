@@ -299,6 +299,8 @@ impl<'a> Recognizer<'a> {
             // At EOF there may be less than a VAD block after the last pause.
             if !self.dormant {
                 self.decode(&block[..pending], &mut emit)?;
+            } else {
+                self.heard += pending as u64;
             }
         }
         self.close(&mut emit);

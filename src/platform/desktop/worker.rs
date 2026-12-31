@@ -29,7 +29,7 @@ pub(super) enum Event {
     /// Partial, new finals, elapsed ms and confirmed discontinuity count.
     Live(Update),
     Recording(super::recording::Update),
-    MicStarted,
+    MicDevice(Option<String>),
     Finished(Vec<Cue>, io::Result<()>, bool),
 }
 

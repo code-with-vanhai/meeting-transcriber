@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use super::live_time::{SILENCE_GUARD, TICKS_PER_SAMPLE};
+use super::live_time::{MIC_SILENCE_GUARD, SILENCE_GUARD, TICKS_PER_SAMPLE};
 
 pub(crate) mod mp4;
 
@@ -170,10 +170,11 @@ impl Mixer {
     // inspecting the queues, so delayed packets cannot shift committed audio.
     pub(crate) fn poll(&mut self, now: u64, block: &mut [i16]) -> Option<usize> {
         let idle = sample_at(self.origin, now.saturating_sub(SILENCE_GUARD));
+        let mic_idle = sample_at(self.origin, now.saturating_sub(MIC_SILENCE_GUARD));
         let mut written = 0;
         while written < block.len() {
             let speaker = self.speaker.limit(self.origin, self.cursor, idle);
-            let mic = self.mic.limit(self.origin, self.cursor, idle);
+            let mic = self.mic.limit(self.origin, self.cursor, mic_idle);
             if self.speaker.closed && self.mic.closed {
                 return (written != 0).then_some(written);
             }

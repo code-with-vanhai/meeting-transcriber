@@ -6,10 +6,7 @@ mod sessions;
 mod stream;
 pub(super) mod teams;
 
-use std::{
-    io,
-    sync::{atomic::AtomicBool, LazyLock},
-};
+use std::{io, sync::LazyLock};
 
 use windows::{
     core::{Result, HSTRING},
@@ -42,20 +39,8 @@ pub(super) fn devices() -> io::Result<Vec<Device>> {
     devices::devices()
 }
 
-/// Captures until `stop` is set or the source is lost.
-///
-/// `Some(id)` captures the speaker endpoint loopback; `None` the default microphone.
-/// `on_packet` receives absolute QPC 100 ns timestamps, mono 16 kHz samples and the
-/// confirmed gap indicator. It may error to abort on bounded queue overflow.
-pub(super) fn capture<T>(
-    id: Option<&str>,
-    stop: &AtomicBool,
-    on_started: impl FnOnce() -> T,
-    on_packet: impl FnMut(&mut T, u64, &[i16], bool) -> io::Result<()>,
-    on_end: impl FnOnce(T) -> io::Result<()>,
-) -> io::Result<()> {
-    stream::capture(id, stop, on_started, on_packet, on_end)
-}
+/// Explicit speaker and mic endpoints, with mono PCM on the absolute QPC timeline.
+pub(super) use stream::{capture, CaptureEvent, Source};
 
 /// QueryPerformanceCounter on the 100 ns timeline of capture timestamps.
 pub(super) fn now() -> io::Result<u64> {
