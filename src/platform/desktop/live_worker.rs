@@ -61,10 +61,11 @@ impl<'scope> Channel<'scope> {
         queued: &'scope AudioBudget,
         wake: &'scope SyncSender<()>,
         mut recording: Input,
+        updates: &'scope LiveUpdates,
     ) -> Self {
         let (send, inbox) = mpsc::sync_channel(QUEUE);
         let handle = scope.spawn(move || {
-            let result = live_capture::capture(id, stop, |time, samples, discontinuity| {
+            let mut deliver = |time, samples: &[i16], discontinuity| {
                 let n = samples.len() as u64;
                 if !queued.reserve(n) {
                     return Err(overload());
@@ -86,6 +87,20 @@ impl<'scope> Channel<'scope> {
                 recording.packet(time, samples);
                 let _ = wake.try_send(());
                 Ok(())
+            };
+            // Keep the device open during mute; dropping/reopening the Windows
+            // default can switch devices or fail. Gate before both audio queues.
+            let result = live_capture::capture(id, stop, |time, samples, discontinuity| {
+                if id.is_some() {
+                    return deliver(time, samples, discontinuity);
+                }
+                let Ok(gate) = updates.mic_gate.try_lock() else {
+                    // Drop instead of waiting on the UI; fail closed.
+                    return Ok(());
+                };
+                gate.send(time, live_capture::now()?, samples, |at, pcm| {
+                    deliver(at, pcm, discontinuity && at == time)
+                })
             });
             drop(send);
             let _ = wake.try_send(());
@@ -365,7 +380,7 @@ fn recognize(
             thread::Builder::new()
                 .name("recording".into())
                 .spawn_scoped(scope, move || {
-                    recording::run(request, origin, inbox, mic_inbox, &updates.mic_muted_at, tx)
+                    recording::run(request, origin, inbox, mic_inbox, tx)
                 })
                 .map(drop)
         });
@@ -375,9 +390,17 @@ fn recognize(
             )));
             (Input::default(), Input::default())
         });
-        let speaker = Channel::start(scope, Some(id), stop, &speaker_queued, &wake, speaker_input);
-        let mut microphone =
-            mic.map(|stop| Channel::start(scope, None, stop, &mic_queued, &wake, mic_input));
+        let speaker = Channel::start(
+            scope,
+            Some(id),
+            stop,
+            &speaker_queued,
+            &wake,
+            speaker_input,
+            updates,
+        );
+        let mut microphone = mic
+            .map(|stop| Channel::start(scope, None, stop, &mic_queued, &wake, mic_input, updates));
         let mut live = Live {
             updates,
             cues: &mut cues,
@@ -553,11 +576,10 @@ impl Live<'_> {
         if self.last_ui.elapsed() < UI || (!changed && self.last_ui.elapsed() < METRICS) {
             return Ok(());
         }
-        let partial = speaker
-            .partial
-            .as_ref()
-            .or_else(|| mic.as_ref().and_then(|feed| feed.partial.as_ref()))
-            .cloned();
+        let partial = [
+            speaker.partial.clone(),
+            mic.as_ref().and_then(|feed| feed.partial.clone()),
+        ];
         let fresh = take_ready(speaker, mic.as_deref_mut());
         self.bytes += fresh.iter().map(|cue| cue.text.len() + 32).sum::<usize>();
         self.cues.extend(fresh.iter().cloned());

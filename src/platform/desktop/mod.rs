@@ -1,7 +1,8 @@
 mod actions;
+mod chat_view;
+mod chrome;
 mod controls;
 mod dialogs;
-mod end_button;
 mod layout;
 mod live;
 mod recording;
@@ -21,7 +22,6 @@ use std::{
         mpsc, Arc,
     },
     thread,
-    time::Instant,
 };
 
 use windows::{
@@ -29,8 +29,8 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            CreateFontIndirectW, DeleteObject, FillRect, InvalidateRect, RedrawWindow,
-            UpdateWindow, HDC, HFONT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+            CreateFontIndirectW, DeleteObject, InvalidateRect, RedrawWindow, UpdateWindow, HDC,
+            HFONT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
         },
         UI::{
             Controls::*,
@@ -68,16 +68,6 @@ const SUBTITLE_CLOSED: u32 = WM_APP + 2;
 enum Tab {
     File,
     Live,
-}
-
-impl Tab {
-    fn from_index(index: LRESULT) -> Self {
-        if index.0 == 1 {
-            Tab::Live
-        } else {
-            Tab::File
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -126,17 +116,22 @@ struct Job {
 pub(super) struct Ui {
     window: HWND,
     tips: HWND,
-    tabs: HWND,
+    tab_live: HWND,
+    tab_file: HWND,
     tab: Tab,
+    chat_tab: Tab,
     label: HWND,
     open: HWND,
-    source_label: HWND,
+    run_dot: HWND,
+    run_label: HWND,
+    run_hint: HWND,
     source_hint: HWND,
     source: HWND,
     refresh: HWND,
     subtitles: HWND,
-    topmost: HWND,
     record: HWND,
+    record_on: bool,
+    mic_toggle: HWND,
     language_label: HWND,
     language: HWND,
     start: HWND,
@@ -147,12 +142,10 @@ pub(super) struct Ui {
     aux1: HWND,
     aux2: HWND,
     error_text: HWND,
-    transcript_label: HWND,
     copy: HWND,
     txt: HWND,
     srt: HWND,
     edit: HWND,
-    partial_box: HWND,
     end: HWND,
     font: HFONT,
     font_height: i32,
@@ -161,8 +154,7 @@ pub(super) struct Ui {
     source_path: Option<PathBuf>,
     job: Option<Job>,
     cues: Vec<Cue>,
-    partial: Option<Cue>,
-    partial_at: Option<Instant>,
+    partial: [Option<Cue>; 2],
     unsaved: bool,
     closing: bool,
     banner: Banner,
@@ -179,6 +171,7 @@ pub(super) fn run() -> io::Result<()> {
 fn start() -> windows::core::Result<()> {
     let class = w!("MeetingTranscriber.Main");
     let title = w!("Meeting Transcriber");
+    let _graphics = chrome::Graphics::start();
     // SAFETY: class fields and control initializers are live for each call; the UI
     // thread owns the parent and all its child windows for the message loop.
     unsafe {
@@ -231,6 +224,10 @@ fn start() -> windows::core::Result<()> {
             return Err(windows::core::Error::from_thread());
         }
         ui.initial_tab();
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MEETING_TRANSCRIBER_CHAT_FIXTURE").is_some() {
+            ui.chat_fixture();
+        }
         let _ = ShowWindow(window, SW_SHOW);
         let _ = UpdateWindow(window);
         let _ = SetFocus(Some(ui.first_focus()));
@@ -273,6 +270,7 @@ impl Ui {
             if msg.hwnd == window && msg.message == WM_TIMER && msg.wParam.0 == 1 {
                 self.tick();
             } else if !(msg.message == WM_KEYDOWN && self.shortcut(msg.wParam.0))
+                && !(subtitles::is_open(self.sub) && IsDialogMessageW(self.sub, msg).as_bool())
                 && !IsDialogMessageW(window, msg).as_bool()
             {
                 let _ = TranslateMessage(msg);
@@ -291,14 +289,23 @@ impl Ui {
         // SAFETY: synchronous messages to live controls.
         unsafe {
             send(self.language, CB_SETCURSEL, 0, 0);
-            send(self.tabs, TCM_SETCURSEL, usize::from(tab == Tab::Live), 0);
-            send(
-                self.record,
-                BM_SETCHECK,
-                usize::from(settings::read(settings::RECORD) == Some(1)),
-                0,
-            );
         }
+    }
+
+    #[cfg(debug_assertions)]
+    fn chat_fixture(&mut self) {
+        self.set_tab(Tab::Live);
+        self.chat_tab = Tab::Live;
+        self.cues = (0..5_000).map(|n| {
+            let body = if n % 17 == 0 {
+                "Một đoạn văn bản dài để thử xuống dòng, đổi kích thước và cuộn theo từng điểm ảnh. ".repeat(30)
+            } else {
+                format!("Dòng thử số {} · Không mở thiết bị âm thanh.", n+1)
+            };
+            Cue { start_ms:n*3000, end_ms:n*3000+1000, text: if n%4 >= 2 { format!("Tôi: {body}") } else { body } }
+        }).collect();
+        self.update_chat(None);
+        self.controls();
     }
 
     fn first_focus(&self) -> HWND {
@@ -330,9 +337,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             WAKE => {}
             SUBTITLE_CLOSED => enqueue(Pending::Action(SUBTITLE_CLOSED as usize)),
             WM_ERASEBKGND => {
-                let mut rect = RECT::default();
-                let _ = GetClientRect(window, &mut rect);
-                FillRect(HDC(wp.0 as _), &rect, theme::brush(Kind::Window));
+                chrome::background(window, HDC(wp.0 as _));
                 return LRESULT(1);
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
@@ -345,15 +350,17 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                     return theme::ctl_color(HDC(wp.0 as _), face, text);
                 }
             }
-            WM_DRAWITEM if wp.0 == END => {
-                end_button::draw(&*(lp.0 as *const DRAWITEMSTRUCT));
-                return LRESULT(1);
-            }
-            WM_NOTIFY => {
-                let header = &*(lp.0 as *const NMHDR);
-                if header.idFrom == TABS && header.code == TCN_SELCHANGE {
-                    enqueue(Pending::Action(TABS));
+            WM_DRAWITEM => {
+                let item = &*(lp.0 as *const DRAWITEMSTRUCT);
+                if item.CtlType == ODT_BUTTON {
+                    chrome::draw(item);
+                    return LRESULT(1);
                 }
+                if item.CtlType == ODT_COMBOBOX {
+                    chrome::combo(item);
+                    return LRESULT(1);
+                }
+                return DefWindowProcW(window, msg, wp, lp);
             }
             WM_COMMAND => {
                 if let Some(id) = command(wp.0) {
@@ -363,7 +370,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             WM_DROPFILES => {
                 enqueue(Pending::Drop(dialogs::dropped(HDROP(wp.0 as _))));
             }
-            WM_CLOSE | WM_SIZE | WM_SETTINGCHANGE | WM_DPICHANGED => {
+            WM_CLOSE | WM_SIZE | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_DPICHANGED => {
                 if msg == WM_DPICHANGED {
                     MIN_TRACK.set((0, 0));
                     let rect = &*(lp.0 as *const RECT);
@@ -430,25 +437,6 @@ fn set(window: HWND, text: &str) {
     unsafe {
         let _ = SetWindowTextW(window, PCWSTR(data.as_ptr()));
     }
-}
-
-fn unsafe_text_len(window: HWND) -> usize {
-    // SAFETY: callers supply a live control owned by the UI thread.
-    unsafe { GetWindowTextLengthW(window) as usize }
-}
-
-unsafe fn selection(edit: HWND) -> (u32, u32) {
-    let (mut a, mut b) = (0_u32, 0_u32);
-    // SAFETY: edit is live and EM_GETSEL writes to two valid u32 outputs synchronously.
-    unsafe {
-        send(
-            edit,
-            EM_GETSEL,
-            (&mut a as *mut u32) as usize,
-            (&mut b as *mut u32) as isize,
-        );
-    }
-    (a, b)
 }
 
 unsafe fn send(window: HWND, message: u32, w: usize, l: isize) -> LRESULT {

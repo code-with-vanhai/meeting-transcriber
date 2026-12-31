@@ -14,9 +14,9 @@ pub(crate) const AUX1: usize = 112;
 pub(crate) const AUX2: usize = 113;
 pub(crate) const REFRESH: usize = 114;
 pub(crate) const SUBTITLES: usize = 115;
-pub(crate) const TOPMOST: usize = 116;
 pub(crate) const SOURCE: usize = 118;
-pub(crate) const TABS: usize = 119;
+pub(crate) const COPY_SELECTED: usize = 126;
+pub(crate) const MIC_TOGGLE: usize = 127;
 pub(crate) const TABS_FILE: usize = 120;
 pub(crate) const TABS_LIVE: usize = 121;
 pub(crate) const ZOOM_IN: usize = 122;
@@ -27,10 +27,10 @@ pub(crate) const RECORD: usize = 125;
 pub(crate) fn command(wparam: usize) -> Option<usize> {
     let id = wparam & 0xffff;
     match (id, wparam >> 16) {
-        // BN_CLICKED (also the posted TOPMOST command from the subtitle window).
+        // BN_CLICKED (also commands posted by the transcript context menu).
         (
             OPEN | START | STOP | COPY | TXT | SRT | DETAILS | END | AUX1 | AUX2 | REFRESH
-            | SUBTITLES | TOPMOST | RECORD,
+            | SUBTITLES | RECORD | TABS_FILE | TABS_LIVE | COPY_SELECTED | MIC_TOGGLE,
             0,
         ) => Some(id),
         (SOURCE, 1) => Some(id), // CBN_SELCHANGE
@@ -45,8 +45,23 @@ mod tests {
     #[test]
     fn actionable_controls_forward_clicks_or_source_selection() {
         for id in [
-            OPEN, START, STOP, COPY, TXT, SRT, DETAILS, END, AUX1, AUX2, REFRESH, SUBTITLES,
-            TOPMOST, RECORD,
+            OPEN,
+            START,
+            STOP,
+            COPY,
+            TXT,
+            SRT,
+            DETAILS,
+            END,
+            AUX1,
+            AUX2,
+            REFRESH,
+            SUBTITLES,
+            RECORD,
+            TABS_FILE,
+            TABS_LIVE,
+            COPY_SELECTED,
+            MIC_TOGGLE,
         ] {
             assert_eq!(command(id), Some(id), "control {id}");
             assert_eq!(command(id | (1 << 16)), None);
@@ -57,9 +72,7 @@ mod tests {
 
     #[test]
     fn tab_notifications_shortcuts_and_passive_controls_are_not_clicks() {
-        for id in [
-            TABS, TABS_FILE, TABS_LIVE, ZOOM_IN, ZOOM_OUT, ZOOM_RESET, LANGUAGE, EDIT, ERROR_TEXT,
-        ] {
+        for id in [ZOOM_IN, ZOOM_OUT, ZOOM_RESET, LANGUAGE, EDIT, ERROR_TEXT] {
             assert_eq!(command(id), None, "control {id}");
             assert_eq!(command(id | (1 << 16)), None);
         }

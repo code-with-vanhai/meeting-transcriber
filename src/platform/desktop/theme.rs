@@ -19,6 +19,8 @@ use windows::Win32::{
 pub(super) enum Kind {
     Window,
     Face,
+    Card,
+    Accent,
     Dim,
     Partial,
     Neutral,
@@ -37,6 +39,7 @@ struct Tones {
 struct Palette {
     window: u32,
     face: u32,
+    card: u32,
     dim: u32,
     neutral: Tones,
     success: Tones,
@@ -50,20 +53,22 @@ const fn tones(text: u32, face: u32) -> Tones {
 }
 
 const LIGHT: Palette = Palette {
-    window: 0x00F6F4F3,
+    window: 0x00F6EFEA,
     face: 0x00FFFFFF,
-    dim: 0x00706056,
-    neutral: tones(0x00241F1B, 0x00FFFFFF),
-    success: tones(0x00386B0F, 0x00EAF4E3),
-    warning: tones(0x0000456B, 0x00D1F3FF),
-    error: tones(0x001E26B3, 0x00E2E4FB),
+    card: 0x00F8F5F3,
+    dim: 0x0079675A,
+    neutral: tones(0x002E2016, 0x00FFFFFF),
+    success: tones(0x002F6B1E, 0x00E6F4E4),
+    warning: tones(0x0000456B, 0x00D6F4FF),
+    error: tones(0x002A1DA1, 0x00E9E7FD),
 };
 
 const DARK: Palette = Palette {
-    window: 0x00241F1C,
-    face: 0x002F2925,
-    dim: 0x00BDB2A9,
-    neutral: tones(0x00F4F2F0, 0x002F2925),
+    window: 0x001F1814,
+    face: 0x002B231D,
+    card: 0x00332B24,
+    dim: 0x00B4A79A,
+    neutral: tones(0x00F2EDE8, 0x002B231D),
     success: tones(0x00A1D67F, 0x0028351F),
     warning: tones(0x0072CBF5, 0x0020303A),
     error: tones(0x00808AFF, 0x00282539),
@@ -116,6 +121,7 @@ fn system_palette() -> Palette {
         Palette {
             window,
             face,
+            card: window,
             dim: if dim == 0 { text } else { dim },
             neutral: Tones { text, face },
             success: Tones { text, face },
@@ -152,6 +158,7 @@ impl Palette {
     fn face(self, kind: Kind) -> u32 {
         match kind {
             Kind::Window => self.window,
+            Kind::Card => self.card,
             Kind::Dim | Kind::Partial => self.face,
             other => self.tones(other).face,
         }
@@ -178,6 +185,7 @@ pub(super) fn refresh() -> bool {
         for kind in [
             Kind::Window,
             Kind::Face,
+            Kind::Card,
             Kind::Dim,
             Kind::Partial,
             Kind::Neutral,
@@ -228,8 +236,22 @@ pub(super) fn brush(kind: Kind) -> HBRUSH {
     })
 }
 
+pub(super) fn face_color(kind: Kind) -> u32 {
+    STATE.with(|s| s.borrow().palette.face(kind))
+}
+
+pub(super) fn mode() -> (bool, bool) {
+    STATE.with(|s| {
+        let state = s.borrow();
+        (state.palette == DARK, !state.owned)
+    })
+}
+
 /// Text colour for a kind; call only after `refresh`.
 pub(super) fn text_color(kind: Kind) -> u32 {
+    if kind == Kind::Accent {
+        return super::chrome::palette().accent;
+    }
     STATE.with(|s| s.borrow().palette.text(kind))
 }
 

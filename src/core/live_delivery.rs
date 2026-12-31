@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use super::Cue;
 
 pub(crate) struct Update {
-    pub(crate) partial: Option<Cue>,
+    pub(crate) partial: [Option<Cue>; 2],
     pub(crate) finals: Vec<Cue>,
     pub(crate) elapsed: u64,
     pub(crate) gaps: u64,
@@ -124,7 +124,7 @@ mod tests {
         let box_ = Mailbox::default();
         for i in 1..=100 {
             box_.publish(Update {
-                partial: Some(cue(i)),
+                partial: [Some(cue(i)), None],
                 finals: vec![cue(i)],
                 elapsed: i * 250,
                 gaps: 0,
@@ -132,16 +132,19 @@ mod tests {
         }
         let update = box_.take().ok_or("missing undrained update")?;
         assert_eq!(update.elapsed, 25_000);
-        assert_eq!(update.partial.map(|c| c.text), Some("100".to_owned()));
+        assert_eq!(
+            update.partial[0].as_ref().map(|c| c.text.as_str()),
+            Some("100")
+        );
         assert!((1..=100).eq(update.finals.iter().map(|c| c.start_ms)));
         box_.publish(Update {
-            partial: None,
+            partial: [None, None],
             finals: vec![cue(101)],
             elapsed: 25_250,
             gaps: 1,
         });
         let next = box_.take().ok_or("missing next update")?;
-        assert!(next.partial.is_none());
+        assert!(next.partial.iter().all(Option::is_none));
         assert_eq!(next.finals[0].start_ms, 101);
         assert_eq!(next.gaps, 1);
         Ok(())

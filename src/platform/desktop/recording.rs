@@ -1,14 +1,6 @@
 //! Dedicated Windows AAC writer, fed by nonblocking capture queues.
 use std::{
-    fs, io,
-    mem::ManuallyDrop,
-    path::PathBuf,
-    ptr, slice,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc::SyncSender,
-    },
-    thread,
+    fs, io, mem::ManuallyDrop, path::PathBuf, ptr, slice, sync::mpsc::SyncSender, thread,
     time::Duration,
 };
 
@@ -37,6 +29,7 @@ pub(super) enum Update {
     },
     Unavailable(String),
     MicUnavailable(String),
+    Gap,
 }
 
 pub(super) fn run(
@@ -44,23 +37,17 @@ pub(super) fn run(
     origin: u64,
     speaker: Inbox,
     mic: Inbox,
-    mute_at: &AtomicU64,
     tx: &SyncSender<Event>,
 ) {
     let report = |update| {
         let _ = tx.send(Event::Recording(update));
     };
-    if let Err(error) = write_session(request, Mixer::new(origin, speaker, mic), mute_at, &report) {
+    if let Err(error) = write_session(request, Mixer::new(origin, speaker, mic), &report) {
         report(Update::Unavailable(error.to_string()));
     }
 }
 
-fn write_session(
-    request: Request,
-    mut mixer: Mixer,
-    mute_at: &AtomicU64,
-    report: &impl Fn(Update),
-) -> io::Result<()> {
+fn write_session(request: Request, mut mixer: Mixer, report: &impl Fn(Update)) -> io::Result<()> {
     let _com = live_capture::Apartment::enter()?;
     // SAFETY: this is the dedicated writer thread, outside a loader callback.
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(mf)?;
@@ -78,25 +65,31 @@ fn write_session(
         }
     };
     report(Update::Started(path.clone()));
+    let mut warned = false;
     let encode = (|| {
         let mut block = [0; 1600];
         loop {
+            if !warned && mixer.overflowed() {
+                report(Update::Gap);
+                warned = true;
+            }
             let now = live_capture::now()?;
-            match mixer.poll(now, mute_at.load(Ordering::Acquire), &mut block) {
+            match mixer.poll(now, &mut block) {
                 Some(0) => thread::sleep(Duration::from_millis(20)),
                 Some(n) => encoder.write(&block[..n], &mut mp4)?,
                 None => return encoder.finish(&mut mp4),
             }
         }
     })();
-    let overflow = mixer.overflowed();
+    // Cover overflow between the final poll and both queues closing.
+    if mixer.overflowed() && !warned {
+        report(Update::Gap);
+    }
     drop(mixer);
     let finalize = mp4.finish();
     let has_audio = mp4.has_audio();
     drop(mp4);
-    let error = encode.and(finalize).err().or_else(|| {
-        overflow.then(|| io::Error::other("Bộ đệm lưu bản ghi đã đầy; bản ghi thiếu âm thanh."))
-    });
+    let error = encode.and(finalize).err();
     if !has_audio {
         let _ = fs::remove_file(&path);
     }

@@ -1,16 +1,16 @@
 //! Detached read-only subtitle window: two latest finals plus the partial line.
 
-use std::{io, ops::Deref};
+use std::io;
 
 use windows::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::Gdi::{
             BeginPaint, CreateFontIndirectW, DeleteObject, DrawTextW, EndPaint, FillRect,
-            GetTextMetricsW, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode,
-            SetTextColor, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
-            MONITOR_DEFAULTTONULL, PAINTSTRUCT, TEXTMETRICW, TRANSPARENT,
+            GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode,
+            SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC,
+            HFONT, MONITOR_DEFAULTTONULL, PAINTSTRUCT, TRANSPARENT,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::*, WindowsAndMessaging::*},
@@ -26,6 +26,9 @@ const MAX_SIZE: i32 = 36;
 struct Sub {
     owner: HWND,
     font: HFONT,
+    bold: HFONT,
+    italic: HFONT,
+    pin: HWND,
     size: i32,
     topmost: bool,
     lines: [String; 2],
@@ -65,6 +68,9 @@ pub(super) fn open(owner: HWND, lines: [&str; 2], partial: &str) -> io::Result<H
         let state = Box::new(Sub {
             owner,
             font: HFONT::default(),
+            bold: HFONT::default(),
+            italic: HFONT::default(),
+            pin: HWND::default(),
             size: settings::read(settings::SUB_SIZE).map_or(DEFAULT_SIZE as i32, |v| {
                 v.clamp(MIN_SIZE as u32, MAX_SIZE as u32) as i32
             }),
@@ -77,6 +83,7 @@ pub(super) fn open(owner: HWND, lines: [&str; 2], partial: &str) -> io::Result<H
         let (x, y, width, height) = placement();
         let window = CreateWindowExW(
             WS_EX_TOOLWINDOW
+                | WS_EX_CONTROLPARENT
                 | if topmost {
                     WS_EX_TOPMOST
                 } else {
@@ -95,6 +102,26 @@ pub(super) fn open(owner: HWND, lines: [&str; 2], partial: &str) -> io::Result<H
             Some((&mut state as *mut Option<Box<Sub>>).cast()),
         )
         .map_err(io::Error::other)?;
+        let pin = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Luôn trên cùng"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+            0,
+            0,
+            0,
+            0,
+            Some(window),
+            Some(HMENU(1 as _)),
+            Some(instance),
+            None,
+        )
+        .inspect_err(|_| {
+            let _ = DestroyWindow(window);
+        })
+        .map_err(io::Error::other)?;
+        sub(window).pin = pin;
+        pin_position(window);
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         Ok(window)
     }
@@ -174,16 +201,7 @@ pub(super) fn zoom(window: HWND, delta: i32) {
     }
 }
 
-pub(super) fn topmost(window: HWND) -> bool {
-    // SAFETY: window is live when called.
-    if !is_open(window) {
-        return false;
-    }
-    // SAFETY: window is live after the check above.
-    unsafe { sub(window).topmost }
-}
-
-pub(super) fn set_topmost(window: HWND, value: bool) {
+fn set_topmost(window: HWND, value: bool) {
     if !is_open(window) {
         return;
     }
@@ -200,6 +218,7 @@ pub(super) fn set_topmost(window: HWND, value: bool) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
+        let _ = InvalidateRect(Some(sub(window).pin), None, false);
     }
 }
 
@@ -251,10 +270,17 @@ unsafe fn rebuild_font(window: HWND) {
         if font.0.is_null() {
             return;
         }
-        if !sub.font.0.is_null() {
-            let _ = DeleteObject(sub.font.into());
+        for old in [sub.font, sub.bold, sub.italic] {
+            if !old.0.is_null() {
+                let _ = DeleteObject(old.into());
+            }
         }
         sub.font = font;
+        logfont.lfWeight = 600;
+        sub.bold = CreateFontIndirectW(&logfont);
+        logfont.lfWeight = 400;
+        logfont.lfItalic = 1;
+        sub.italic = CreateFontIndirectW(&logfont);
     }
 }
 
@@ -262,15 +288,20 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
-/// Keeps at most `max` characters, dropping from the front at a word boundary.
-fn clip(text: &str, max: usize) -> &str {
-    let count = text.chars().count();
-    if count <= max {
-        return text;
+unsafe fn pin_position(window: HWND) {
+    // SAFETY: called on the live subtitle window; there is no child to move during early creation.
+    unsafe {
+        let pin = sub(window).pin;
+        if pin.0.is_null() {
+            return;
+        }
+        let dpi = GetDpiForWindow(window).max(96) as i32;
+        let mut rect = RECT::default();
+        let _ = GetClientRect(window, &mut rect);
+        let size = 28 * dpi / 96;
+        let margin = 8 * dpi / 96;
+        let _ = MoveWindow(pin, rect.right - size - margin, margin, size, size, true);
     }
-    let skip = count - max;
-    let start = text.char_indices().nth(skip).map_or(0, |(i, _)| i);
-    text[start..].trim_start()
 }
 
 unsafe fn paint(window: HWND) {
@@ -285,29 +316,46 @@ unsafe fn paint(window: HWND) {
         FillRect(hdc, &ps.rcPaint, super::theme::brush(Kind::Face));
         SetBkMode(hdc, TRANSPARENT);
         let old = SelectObject(hdc, sub.font.into());
-        let mut tm = TEXTMETRICW::default();
-        let _ = GetTextMetricsW(hdc, &mut tm);
         let mut rect = RECT::default();
         let _ = GetClientRect(window, &mut rect);
-        rect.left += inset;
-        rect.right -= inset;
+        rect.left += 2 * inset;
+        rect.right -= 6 * inset;
         rect.top += inset;
         let block = ((rect.bottom - rect.top - inset) / 3).max(1);
-        let limit = ((rect.right - rect.left) / tm.tmAveCharWidth.max(1)).max(1) as usize;
         let lines = [
-            (sub.lines[0].deref(), Kind::Dim),
-            (sub.lines[1].deref(), Kind::Neutral),
-            (sub.partial.deref(), Kind::Partial),
+            (sub.lines[0].as_str(), Kind::Dim, sub.font),
+            (sub.lines[1].as_str(), Kind::Neutral, sub.bold),
+            (sub.partial.as_str(), Kind::Partial, sub.italic),
         ];
-        for (text, kind) in lines {
+        for (text, kind, font) in lines {
             let bottom = rect.top + block;
             if !text.is_empty() {
+                let mut area = RECT { bottom, ..rect };
+                let text = if let Some(body) = text.strip_prefix("Tôi: ") {
+                    SelectObject(hdc, sub.bold.into());
+                    SetTextColor(
+                        hdc,
+                        windows::Win32::Foundation::COLORREF(super::chrome::palette().accent),
+                    );
+                    super::chat_view::draw_text(
+                        hdc,
+                        w!("Tôi: ").as_wide(),
+                        &mut area,
+                        DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+                    let mut extent = SIZE::default();
+                    let _ = GetTextExtentPoint32W(hdc, w!("Tôi: ").as_wide(), &mut extent);
+                    area.left += extent.cx;
+                    body
+                } else {
+                    text
+                };
+                SelectObject(hdc, font.into());
                 SetTextColor(
                     hdc,
                     windows::Win32::Foundation::COLORREF(super::theme::text_color(kind)),
                 );
-                let mut data = wide(clip(text, limit));
-                let mut area = RECT { bottom, ..rect };
+                let mut data = wide(text);
                 DrawTextW(
                     hdc,
                     &mut data,
@@ -351,6 +399,54 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 paint(window);
                 LRESULT(0)
             }
+            WM_SIZE => {
+                pin_position(window);
+                LRESULT(0)
+            }
+            WM_COMMAND if wp.0 == 1 => {
+                set_topmost(window, !sub(window).topmost);
+                LRESULT(0)
+            }
+            WM_DRAWITEM if wp.0 == 1 => {
+                let item = &*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT);
+                let palette = super::chrome::palette();
+                let on = sub(window).topmost;
+                let face = if on {
+                    palette.soft
+                } else {
+                    super::theme::face_color(Kind::Face)
+                };
+                let r = item.rcItem;
+                let focused = item.itemState.0 & windows::Win32::UI::Controls::ODS_FOCUS.0 != 0;
+                super::chrome::round(
+                    item.hDC,
+                    r,
+                    (r.bottom - r.top) / 2,
+                    face,
+                    if focused {
+                        palette.accent
+                    } else {
+                        palette.line
+                    },
+                    if focused { 2 } else { 1 },
+                );
+                SetBkMode(item.hDC, TRANSPARENT);
+                SetTextColor(
+                    item.hDC,
+                    windows::Win32::Foundation::COLORREF(if on {
+                        palette.accent
+                    } else {
+                        super::theme::text_color(Kind::Dim)
+                    }),
+                );
+                super::chat_view::draw_text(
+                    item.hDC,
+                    w!("⚑").as_wide(),
+                    &mut r.clone(),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                LRESULT(1)
+            }
             WM_DPICHANGED => {
                 let rect = &*(lp.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -363,6 +459,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 rebuild_font(window);
+                pin_position(window);
                 let _ = InvalidateRect(Some(window), None, true);
                 LRESULT(0)
             }
@@ -404,8 +501,10 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 let state = SetWindowLongPtrW(window, GWL_USERDATA, 0) as *mut Sub;
                 if !state.is_null() {
                     let state = Box::from_raw(state);
-                    if !state.font.0.is_null() {
-                        let _ = DeleteObject(state.font.into());
+                    for font in [state.font, state.bold, state.italic] {
+                        if !font.0.is_null() {
+                            let _ = DeleteObject(font.into());
+                        }
                     }
                 }
                 DefWindowProcW(window, msg, wp, lp)
@@ -423,7 +522,6 @@ unsafe fn menu(window: HWND, at: POINT) {
             return;
         };
         let state = sub(window);
-        let owner = state.owner;
         let check = if state.topmost {
             MF_CHECKED
         } else {
@@ -448,9 +546,7 @@ unsafe fn menu(window: HWND, at: POINT) {
             return;
         }
         match chosen.0 as u32 {
-            1 => {
-                let _ = PostMessageW(Some(owner), WM_COMMAND, WPARAM(super::TOPMOST), LPARAM(0));
-            }
+            1 => set_topmost(window, !sub(window).topmost),
             2 => zoom(window, 1),
             3 => zoom(window, -1),
             4 => zoom(window, 0),

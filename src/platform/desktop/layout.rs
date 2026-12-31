@@ -54,163 +54,243 @@ impl Ui {
                     }
                 }
             }
-            let (margin, block, gap) = (dip(16), dip(12), dip(8));
+            let (margin, gap) = (dip(16), dip(8));
             let row = dip(32).max(self.font_height + dip(12));
-            let scale = self.text_scale;
-            let end_diameter = dip(36) * scale / 100;
+            let primary = dip(48).max(self.font_height + dip(22));
+            let line = self.font_height.max(dip(12)) + dip(3);
             let live = self.tab == Tab::Live;
+            let running = self.job.is_some();
+            let detail = self.banner.detail.is_some();
             let actions = self.banner.actions.iter().filter(|a| a.is_some()).count() as i32;
-            let has_detail = self.banner.detail.is_some();
-            let detail = if self.expanded { 2 * row + gap } else { 0 };
-            let banner = 2 * row + i32::from(actions > 0 || has_detail) * (row + gap);
-            let rows = 1 + 3 + 1 + 1 + 1 + banner / row + if live { 3 } else { 0 } + 2;
-            let mut track = RECT {
-                right: dip(380) * scale / 100,
-                bottom: 2 * margin
-                    + rows * row
-                    + dip(10)
-                    + 8 * block
-                    + 3 * gap
-                    + detail
-                    + end_diameter,
-                ..Default::default()
-            };
-            let _ = AdjustWindowRectExForDpi(
-                &mut track,
-                WS_OVERLAPPEDWINDOW,
-                false,
-                WS_EX_CONTROLPARENT,
-                dpi,
-            );
-            let min_width = (track.right - track.left).max(dip(420));
-            let min_height = (track.bottom - track.top).max(dip(560));
-            MIN_TRACK.set((min_width, min_height));
+            let banner = self.banner_visible();
+            let end_diameter = dip(36);
+            let bar_height = end_diameter / 2 + row + gap + primary + dip(12);
+            let minimum_height = dip(560) + (row - dip(32)) * 4 + (line - dip(15)) * 3;
+            let minimum_width = dip(420).max(dip(420) * self.text_scale / 100);
+            MIN_TRACK.set((minimum_width, minimum_height));
             if IsIconic(self.window).as_bool() {
                 return;
-            }
-            let mut outer = RECT::default();
-            if !IsZoomed(self.window).as_bool() && GetWindowRect(self.window, &mut outer).is_ok() {
-                let (width, height) = (outer.right - outer.left, outer.bottom - outer.top);
-                if width < min_width || height < min_height {
-                    let _ = SetWindowPos(
-                        self.window,
-                        None,
-                        0,
-                        0,
-                        width.max(min_width),
-                        height.max(min_height),
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
             }
             let mut rect = RECT::default();
             let _ = GetClientRect(self.window, &mut rect);
             let width = (rect.right - 2 * margin).max(1);
-            let mut y = margin;
+            let mut y = dip(12);
+            let mut status_card = None;
+            let mut banner_card = None;
             let place = |control, x, y, w: i32, h: i32| {
-                let _ = MoveWindow(control, margin + x, y, w.max(1), h.max(1), true);
+                let _ = MoveWindow(control, margin + x, y, w.max(1), h.max(1), false);
             };
-            // tab → source/file → language + main action → progress → banner →
-            // transcript header → transcript (+ partial) → status row.
-            place(self.tabs, 0, y, width, row + dip(4));
-            y += row + dip(4) + block;
-            place(self.label, 0, y, width, row);
-            place(self.open, 0, y + row + gap, width, row);
-            let third = (width - 2 * gap) / 3;
-            let label_width = width / 2;
-            place(self.source_label, 0, y, label_width, row);
+            let tabs_row = row.max(dip(34));
+            let tab_gap = dip(6);
+            let tab = (width - tab_gap) / 2;
+            place(self.tab_live, 0, y, tab, tabs_row);
             place(
-                self.source,
-                label_width + gap,
+                self.tab_file,
+                tab + tab_gap,
                 y,
-                width - label_width - gap,
-                row * 7,
+                width - tab - tab_gap,
+                tabs_row,
             );
-            let live_y = y + if live { row } else { 0 };
-            place(self.source_hint, 0, y + row, width, row);
-            place(self.refresh, 0, live_y + row + gap, third, row);
-            place(
-                self.subtitles,
-                third + gap,
-                live_y + row + gap,
-                width - 2 * (third + gap),
-                row,
-            );
-            place(self.topmost, width - third, live_y + row + gap, third, row);
-            let half = (width - gap) / 2;
-            place(self.record, 0, live_y + 2 * (row + gap), width, row);
-            y = live_y + 3 * row + 2 * gap + block;
-            place(self.language_label, 0, y, half, row);
-            place(self.language, half + gap, y, half, row);
-            y += row + block;
-            place(self.start, 0, y, half, row);
-            place(self.stop, half + gap, y, half, row);
-            y += row + block;
-            place(self.progress, 0, y, width, dip(10));
-            y += dip(10) + block;
-            place(self.status, 0, y, width, 2 * row);
-            y += 2 * row + gap;
-            if actions > 0 || has_detail {
-                place(self.aux1, 0, y, third, row);
-                place(self.aux2, third + gap, y, width - 2 * (third + gap), row);
-                place(self.details, width - third, y, third, row);
+            y += tabs_row + dip(10);
+            let language = dip(108) * self.text_scale / 100;
+            for combo in [self.source, self.language] {
+                send(combo, CB_SETITEMHEIGHT, usize::MAX, (row - dip(5)) as isize);
+                send(combo, CB_SETITEMHEIGHT, 0, (line + dip(8)) as isize);
+            }
+            if live && running {
+                let height = (3 * line + dip(8)).max(dip(50));
+                status_card = Some(RECT {
+                    left: margin,
+                    right: rect.right - margin,
+                    top: y,
+                    bottom: y + height,
+                });
+                place(self.run_dot, dip(8), y + dip(2), dip(14), line + dip(3));
+                place(
+                    self.run_label,
+                    dip(22),
+                    y + dip(2),
+                    width - dip(30),
+                    line + dip(3),
+                );
+                place(
+                    self.run_hint,
+                    dip(8),
+                    y + line + dip(3),
+                    width - dip(16),
+                    2 * line,
+                );
+                y += height;
+            } else if live {
+                place(self.source, 0, y, width - language - row - 2 * gap, 7 * row);
+                place(self.refresh, width - language - row - gap, y, row, row);
+                place(self.language, width - language, y, language, 4 * row);
                 y += row + gap;
+                place(self.source_hint, 0, y, width, line);
+                y += line + dip(10);
+                let card = (3 * line + gap + dip(5)).max(dip(54));
+                place(self.record, 0, y, width, card);
+                y += card;
+            } else {
+                let open = dip(108) * self.text_scale / 100;
+                place(self.label, dip(8), y + row / 4, width - open - gap, line);
+                place(self.open, width - open, y, open, row);
+                y += row + gap;
+                if running {
+                    place(self.progress, 0, y + line + gap, width, dip(8));
+                } else {
+                    place(
+                        self.language_label,
+                        0,
+                        y + row / 4,
+                        width - language - gap,
+                        line,
+                    );
+                    place(self.language, width - language, y, language, 4 * row);
+                    y += row;
+                }
             }
-            if self.expanded {
-                place(self.error_text, 0, y, width, 2 * row);
-                y += detail;
+            let bar_top = (rect.bottom - bar_height).max(0);
+            if banner {
+                let progress_status = !live && running && self.banner.kind == Kind::Neutral;
+                let available = (bar_top - dip(20) - dip(120) - y).max(0);
+                let show_detail_inline = detail && !progress_status;
+                let actions_height = if actions > 0 { row + gap } else { 0 };
+                let paragraph = if progress_status {
+                    line
+                } else {
+                    (available - actions_height - gap).clamp(2 * line, 3 * line)
+                };
+                let detail_width = (dip(76) * self.text_scale / 100).min(width / 3);
+                let text_width = if show_detail_inline {
+                    width - detail_width - gap
+                } else {
+                    width
+                };
+                if !progress_status {
+                    y += dip(6);
+                    banner_card = Some((
+                        RECT {
+                            left: margin,
+                            right: rect.right - margin,
+                            top: y,
+                            bottom: y + paragraph + dip(12),
+                        },
+                        self.banner.kind,
+                    ));
+                    y += dip(6);
+                }
+                let inset = if progress_status { 0 } else { dip(10) };
+                place(self.status, inset, y, text_width - 2 * inset, paragraph);
+                if show_detail_inline {
+                    place(
+                        self.details,
+                        width - detail_width - dip(4),
+                        y,
+                        detail_width,
+                        row.min(paragraph),
+                    );
+                }
+                y += paragraph + if progress_status { 0 } else { dip(6) };
+                if progress_status {
+                    y += gap + dip(8);
+                }
+                if actions > 0 {
+                    let half = (width - gap) / 2;
+                    place(self.aux1, 0, y + gap, half, row);
+                    place(self.aux2, half + gap, y + gap, width - half - gap, row);
+                    y += row + gap;
+                }
+                if self.expanded && detail {
+                    let height = (bar_top - dip(20) - dip(120) - y).clamp(2 * line, 4 * line);
+                    place(self.error_text, 0, y + gap, width, height);
+                    y += height + gap;
+                }
             }
-            y += block - gap;
-            let label_width = dip(72) * scale / 100;
-            place(self.transcript_label, 0, y, label_width, row);
-            let rest = (width - label_width - gap).max(1);
-            let third = (rest - 2 * gap) / 3;
-            place(self.copy, label_width + gap, y, third, row);
-            place(self.txt, label_width + gap + third + gap, y, third, row);
-            place(
-                self.srt,
-                label_width + gap + 2 * (third + gap),
-                y,
-                rest - 2 * (third + gap),
-                row,
+            let header = y + dip(8);
+            let list_bottom = bar_top - dip(20);
+            let _ = MoveWindow(
+                self.edit,
+                0,
+                header,
+                rect.right.max(1),
+                (list_bottom - header).max(1),
+                false,
             );
-            y += row + gap;
-            let partial_height = if live { 2 * row + gap } else { 0 };
-            let bottom = rect.bottom - margin - partial_height;
-            // Reserve a fixed strip outside EDIT's scrollable pixels. Neither
-            // ScrollWindow nor an asynchronous repaint can touch the button.
-            let end_y = bottom - end_diameter;
-            place(self.edit, 0, y, width, end_y - gap - y);
+            chat_view::layout(self.edit, self.font, dpi as i32);
+
+            let util_top = bar_top + end_diameter / 2;
+            let unit = (width - 3 * gap) * 2 / 9;
+            for (i, control) in [self.copy, self.txt, self.srt, self.subtitles]
+                .into_iter()
+                .enumerate()
+            {
+                let x = i as i32 * (unit + gap);
+                place(
+                    control,
+                    x,
+                    util_top,
+                    if i == 3 { width - x } else { unit },
+                    row,
+                );
+            }
+            let primary_top = util_top + row + gap;
+            place(self.start, 0, primary_top, width, primary);
+            let mic_width = if self.mic_status().is_some() {
+                (dip(140) * self.text_scale / 100).min(width / 2) + gap
+            } else {
+                0
+            };
+            place(self.mic_toggle, 0, primary_top, mic_width - gap, primary);
+            place(
+                self.stop,
+                mic_width,
+                primary_top,
+                width - mic_width,
+                primary,
+            );
             place(
                 self.end,
                 (width - end_diameter) / 2,
-                end_y,
+                bar_top - end_diameter / 2,
                 end_diameter,
                 end_diameter,
             );
-            if live {
-                place(self.partial_box, 0, bottom + gap, width, 2 * row);
-            }
+            chrome::state(
+                live,
+                self.record_on,
+                self.mic_status() == Some(live::MicStatus::Muted),
+                (header, bar_top),
+                status_card,
+                banner_card,
+            );
+            let _ = RedrawWindow(
+                Some(self.window),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
         }
     }
 
     fn controls_all(&self) -> [HWND; 26] {
         [
-            self.tips,
-            self.tabs,
+            self.tab_live,
+            self.tab_file,
             self.label,
             self.open,
-            self.source_label,
-            self.source_hint,
             self.source,
             self.refresh,
-            self.subtitles,
-            self.topmost,
+            self.source_hint,
             self.record,
             self.language_label,
             self.language,
+            self.run_dot,
+            self.run_label,
+            self.run_hint,
             self.start,
             self.stop,
+            self.mic_toggle,
             self.details,
             self.error_text,
             self.aux1,
@@ -218,9 +298,8 @@ impl Ui {
             self.copy,
             self.txt,
             self.srt,
-            self.edit,
+            self.subtitles,
             self.end,
-            self.partial_box,
             self.status,
         ]
     }

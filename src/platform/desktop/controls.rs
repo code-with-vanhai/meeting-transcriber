@@ -1,43 +1,52 @@
 use super::*;
-use windows::core::{w, PWSTR};
+use windows::core::PWSTR;
 
 impl Ui {
     pub(super) fn new(window: HWND) -> windows::core::Result<Self> {
-        let child = |class, title, style, ex, id| {
-            // SAFETY: parent is owned by this thread; predefined control classes and titles are static.
-            unsafe {
-                CreateWindowExW(
-                    ex,
-                    class,
-                    title,
-                    WS_CHILD | WS_VISIBLE | style,
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some(window),
-                    Some(HMENU(id as _)),
-                    None,
-                    None,
-                )
-            }
+        // SAFETY: this thread owns the parent and all control classes and titles are static.
+        let child = |class, title, style, ex, id| unsafe {
+            CreateWindowExW(
+                ex,
+                class,
+                title,
+                WS_CHILD | WS_VISIBLE | style,
+                0,
+                0,
+                0,
+                0,
+                Some(window),
+                Some(HMENU(id as _)),
+                None,
+                None,
+            )
         };
-        let no_style = WINDOW_STYLE(0);
+        let plain = WINDOW_STYLE(0);
         let none = WINDOW_EX_STYLE(0);
         let noprefix = WINDOW_STYLE(windows::Win32::System::SystemServices::SS_NOPREFIX.0);
         let label = |title, style| child(w!("STATIC"), title, style | noprefix, none, 0);
-        let button = |title, id| child(w!("BUTTON"), title, WS_TABSTOP, none, id);
-        let check = |title, id| {
-            child(
+        let button = |title, id| {
+            let handle = child(
                 w!("BUTTON"),
                 title,
-                WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                none,
+                id,
+            )?;
+            chrome::install(handle)?;
+            Ok::<_, windows::core::Error>(handle)
+        };
+        let combo = |id| {
+            child(
+                w!("COMBOBOX"),
+                w!(""),
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32),
                 none,
                 id,
             )
         };
-        let edit = |style, ex, id| child(w!("EDIT"), w!(""), style | noprefix, ex, id);
-        // Creation order is the Tab order required by the spec.
+        // Win32 creation order is the keyboard tab order.
         let mut ui = Self {
             window,
             tips: child(
@@ -47,72 +56,52 @@ impl Ui {
                 none,
                 0,
             )?,
-            tabs: child(WC_TABCONTROLW, w!(""), WS_TABSTOP, none, TABS)?,
+            tab_live: button(w!("Trực tiếp"), TABS_LIVE)?,
+            tab_file: button(w!("Tệp"), TABS_FILE)?,
             tab: Tab::File,
+            chat_tab: Tab::File,
             label: label(
-                w!("Kéo thả WAV hoặc MP4 vào đây"),
+                w!("Chưa chọn tệp WAV hoặc MP4"),
                 WINDOW_STYLE(windows::Win32::System::SystemServices::SS_PATHELLIPSIS.0),
             )?,
             open: button(w!("Chọn tệp…"), OPEN)?,
-            source_label: label(w!("Tiếng loa máy tính"), no_style)?,
+            source: combo(SOURCE)?,
+            refresh: button(w!("Làm mới thiết bị loa"), REFRESH)?,
+            language_label: label(w!("Ngôn ngữ trong tệp"), plain)?,
+            language: combo(LANGUAGE)?,
             source_hint: label(
-                w!("Thu mọi âm thanh phát ra loa, gồm cả ứng dụng khác"),
-                no_style,
+                w!("Thu mọi âm thanh phát ra loa, gồm cả ứng dụng khác."),
+                plain,
             )?,
-            source: child(
-                w!("COMBOBOX"),
+            record: button(w!("Lưu bản ghi âm"), RECORD)?,
+            record_on: settings::read(settings::RECORD) == Some(1),
+            run_dot: label(w!("●"), plain)?,
+            run_label: label(
                 w!(""),
-                WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-                none,
-                SOURCE,
+                WINDOW_STYLE(windows::Win32::System::SystemServices::SS_ENDELLIPSIS.0),
             )?,
-            refresh: button(w!("Làm mới"), REFRESH)?,
-            subtitles: button(w!("Phụ đề tách rời"), SUBTITLES)?,
-            topmost: check(w!("Luôn trên cùng"), TOPMOST)?,
-            record: check(w!("Lưu bản ghi âm"), RECORD)?,
-            language_label: label(w!("Ngôn ngữ"), no_style)?,
-            language: child(
-                w!("COMBOBOX"),
-                w!(""),
-                WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-                none,
-                LANGUAGE,
-            )?,
-            start: button(w!("Chép lời"), START)?,
-            stop: button(w!("Dừng"), STOP)?,
+            run_hint: label(w!(""), plain)?,
+            progress: child(PROGRESS_CLASSW, w!(""), plain, none, 0)?,
+            status: label(w!(""), plain)?,
             details: button(w!("Chi tiết"), DETAILS)?,
             aux1: button(w!(""), AUX1)?,
             aux2: button(w!(""), AUX2)?,
-            copy: button(w!("Sao chép"), COPY)?,
-            txt: button(w!("Xuất TXT…"), TXT)?,
-            srt: button(w!("Xuất SRT…"), SRT)?,
-            edit: edit(
-                WS_TABSTOP
-                    | WS_VSCROLL
-                    | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
-                WS_EX_CLIENTEDGE,
-                EDIT,
-            )?,
-            end: child(
-                w!("BUTTON"),
-                w!("Về cuối"),
-                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
-                none,
-                END,
-            )?,
-            partial_box: edit(
-                WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
-                WS_EX_CLIENTEDGE,
-                120,
-            )?,
-            progress: child(PROGRESS_CLASSW, w!(""), no_style, none, 0)?,
-            status: child(w!("STATIC"), w!(""), noprefix, WS_EX_STATICEDGE, 121)?,
-            error_text: edit(
+            error_text: child(
+                w!("EDIT"),
+                w!(""),
                 WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
                 WS_EX_CLIENTEDGE,
                 ERROR_TEXT,
             )?,
-            transcript_label: label(w!("Bản chép"), no_style)?,
+            edit: chat_view::create(window)?,
+            copy: button(w!("Sao chép"), COPY)?,
+            txt: button(w!("Xuất TXT"), TXT)?,
+            srt: button(w!("Xuất SRT"), SRT)?,
+            subtitles: button(w!("Phụ đề tách rời"), SUBTITLES)?,
+            mic_toggle: button(w!("Tắt micro"), MIC_TOGGLE)?,
+            start: button(w!("Chép lời"), START)?,
+            stop: button(w!("Dừng"), STOP)?,
+            end: button(w!("Về cuối bản chép (End)"), END)?,
             font: HFONT::default(),
             font_height: 0,
             text_scale: 100,
@@ -120,8 +109,7 @@ impl Ui {
             source_path: None,
             job: None,
             cues: Vec::new(),
-            partial: None,
-            partial_at: None,
+            partial: [None, None],
             unsaved: false,
             closing: false,
             banner: Banner::plain("Chọn tệp để bắt đầu."),
@@ -130,50 +118,25 @@ impl Ui {
             live: live::Live::default(),
             initialised: false,
         };
-        // SAFETY: all messages are synchronous; string pointers remain valid until return.
+        // SAFETY: the combo messages synchronously copy static strings into a live control.
         unsafe {
             for language in [w!("Tiếng Việt"), w!("English")] {
                 send(ui.language, CB_ADDSTRING, 0, language.0 as isize);
             }
             send(ui.language, CB_SETCURSEL, 0, 0);
-            send(ui.edit, EM_SETLIMITTEXT, i32::MAX as usize, 0);
             send(ui.progress, PBM_SETRANGE32, 0, 100);
-            for (index, item) in [w!("Tệp"), w!("Trực tiếp")].into_iter().enumerate() {
-                let mut text: Vec<u16> = String::from_utf16_lossy(item.as_wide())
-                    .encode_utf16()
-                    .chain(Some(0))
-                    .collect();
-                let info = TCITEMW {
-                    mask: TCIF_TEXT,
-                    pszText: PWSTR(text.as_mut_ptr()),
-                    ..Default::default()
-                };
-                send(
-                    ui.tabs,
-                    TCM_INSERTITEMW,
-                    index,
-                    &info as *const TCITEMW as isize,
-                );
-            }
-            BANNER.with(|b| b.set((ui.status.0 as usize, Kind::Neutral)));
+            BANNER.set((ui.status.0 as usize, Kind::Neutral));
             COLORS.with(|colors| {
                 let mut colors = colors.borrow_mut();
-                let window_text = (Kind::Window, Kind::Neutral);
-                for control in [
-                    ui.label,
-                    ui.source_label,
-                    ui.source_hint,
-                    ui.language_label,
-                    ui.transcript_label,
-                ] {
-                    colors.insert(control.0 as usize, window_text);
+                for control in [ui.label, ui.language_label, ui.error_text] {
+                    colors.insert(control.0 as usize, (Kind::Face, Kind::Neutral));
                 }
-                colors.insert(ui.edit.0 as usize, (Kind::Face, Kind::Neutral));
-                colors.insert(ui.error_text.0 as usize, (Kind::Face, Kind::Neutral));
-                colors.insert(ui.partial_box.0 as usize, (Kind::Face, Kind::Partial));
+                colors.insert(ui.source_hint.0 as usize, (Kind::Face, Kind::Dim));
+                colors.insert(ui.run_hint.0 as usize, (Kind::Card, Kind::Dim));
+                colors.insert(ui.run_label.0 as usize, (Kind::Card, Kind::Neutral));
+                colors.insert(ui.run_dot.0 as usize, (Kind::Card, Kind::Accent));
             });
         }
-        end_button::install(ui.end)?;
         ui.tips();
         ui.layout(true);
         ui.controls();
@@ -194,15 +157,15 @@ impl Ui {
             (self.srt, w!("Lưu bản chép dạng SRT (Ctrl+Shift+S)")),
             (self.subtitles, w!("Mở cửa sổ phụ đề tách rời")),
             (self.refresh, w!("Quét lại thiết bị phát âm thanh")),
-            (
-                self.topmost,
-                w!("Giữ cửa sổ phụ đề trên cùng (Ctrl+Plus/Minus/0 đổi cỡ chữ)"),
-            ),
         ];
-        // SAFETY: synchronous tooltip messages; strings are static.
+        // SAFETY: the tooltip copies each info rectangle; referenced caption strings are static.
         unsafe {
-            let width = 400 * GetDpiForWindow(self.window) as usize / 96;
-            send(self.tips, TTM_SETMAXTIPWIDTH, 0, width as isize);
+            send(
+                self.tips,
+                TTM_SETMAXTIPWIDTH,
+                0,
+                (400 * GetDpiForWindow(self.window) / 96) as isize,
+            );
             for (control, text) in items {
                 let info = TTTOOLINFOW {
                     cbSize: size_of::<TTTOOLINFOW>() as u32,
@@ -222,83 +185,120 @@ impl Ui {
         }
     }
 
-    /// Enables, disables, shows and hides every control from the current state.
     pub(super) fn controls(&mut self) {
         let running = self.job.is_some();
         let file = self.tab == Tab::File;
         let has_text = !self.cues.is_empty();
-        // SAFETY: each handle is a live control owned by this UI thread.
+        let mic = self.mic_status();
+        let blocked = self.live.model_missing;
+        let detail = self.banner.detail.is_some();
+        let has_banner = self.banner_visible();
+        let can_start = if file {
+            self.input.is_some()
+        } else {
+            self.live_selected().is_some() && !blocked
+        };
+        let can_stop = self
+            .job
+            .as_ref()
+            .is_some_and(|job| !job.stop.load(Ordering::Relaxed));
+        let empty = if file {
+            (
+                "Chọn tệp để bắt đầu.",
+                "Chấp nhận tệp WAV hoặc MP4. Mở nhanh: Ctrl+O.",
+            )
+        } else if blocked {
+            (
+                "Chưa thể chép lời.",
+                "Đặt mô hình vào thư mục models rồi mở lại ứng dụng.",
+            )
+        } else if self.record_on {
+            (
+                "Cuộc trò chuyện sẽ hiện ở đây.",
+                "Bấm Bắt đầu để thu và chép lời.",
+            )
+        } else {
+            ("Cuộc trò chuyện sẽ hiện ở đây.", "Bấm Bắt đầu để chép lời.")
+        };
+        chat_view::empty(self.edit, empty);
+        // SAFETY: these controls belong to the current UI thread, and all message arguments are scalar.
         unsafe {
             for (control, visible) in [
                 (self.label, file),
                 (self.open, file),
-                (self.source_label, !file),
-                (self.source_hint, !file),
-                (self.source, !file),
-                (self.refresh, !file),
-                (self.subtitles, !file),
-                (self.topmost, !file),
-                (self.record, !file),
-                (self.partial_box, !file),
-            ] {
-                let _ = ShowWindow(control, if visible { SW_SHOW } else { SW_HIDE });
-            }
-            let _ = EnableWindow(self.open, !running);
-            let can_start = if file {
-                self.input.is_some()
-            } else {
-                self.live_selected().is_some()
-            };
-            let _ = EnableWindow(self.start, !running && can_start);
-            let _ = EnableWindow(self.refresh, !running);
-            let _ = EnableWindow(self.source, !running && self.live_has_devices());
-            let _ = EnableWindow(self.record, !running);
-            let _ = EnableWindow(self.language, !running);
-            let _ = EnableWindow(self.subtitles, !file && (running || has_text));
-            send(
-                self.topmost,
-                BM_SETCHECK,
-                usize::from(subtitles::topmost(self.sub)),
-                0,
-            );
-            let _ = EnableWindow(self.topmost, subtitles::is_open(self.sub));
-            let can_stop = self
-                .job
-                .as_ref()
-                .is_some_and(|job| !job.stop.load(Ordering::Relaxed));
-            if !can_stop && GetFocus() == self.stop {
-                let _ = SetFocus(Some(self.edit));
-            }
-            let _ = EnableWindow(self.stop, can_stop);
-            let _ = EnableWindow(self.copy, has_text);
-            for control in [self.txt, self.srt] {
-                let _ = EnableWindow(control, !running && has_text);
-            }
-            let detail = self.banner.detail.is_some();
-            let _ = EnableWindow(self.details, detail);
-            let focus = GetFocus();
-            if (!self.expanded && focus == self.error_text) || (!detail && focus == self.details) {
-                let _ = SetFocus(Some(self.edit));
-            }
-            for (control, visible) in [
+                (self.language_label, file && !running),
+                (self.source, !file && !running),
+                (self.source_hint, !file && !running),
+                (self.refresh, !file && !running),
+                (self.language, !running),
+                (self.record, !file && !running),
+                (self.run_dot, !file && running),
+                (self.run_label, !file && running),
+                (self.run_hint, !file && running),
+                (self.progress, file && running),
+                (self.start, !running),
+                (self.stop, running),
+                (self.mic_toggle, mic.is_some()),
+                (self.status, has_banner),
                 (self.details, detail),
                 (self.error_text, self.expanded && detail),
                 (self.aux1, self.banner.actions[0].is_some()),
                 (self.aux2, self.banner.actions[1].is_some()),
             ] {
+                if !visible && GetFocus() == control {
+                    let _ = SetFocus(Some(self.edit));
+                }
                 let _ = ShowWindow(control, if visible { SW_SHOW } else { SW_HIDE });
             }
-            BANNER.with(|b| b.set((self.status.0 as usize, self.banner.kind)));
-            let _ = InvalidateRect(Some(self.status), None, true);
+            for (control, enabled) in [
+                (self.tab_live, !running || !file),
+                (self.tab_file, !running || file),
+                (self.open, !running),
+                (self.start, can_start && !running),
+                (self.stop, can_stop),
+                (
+                    self.mic_toggle,
+                    mic.is_some_and(|x| x != live::MicStatus::Unavailable) && can_stop,
+                ),
+                (self.refresh, !running),
+                (self.source, !running && self.live_has_devices()),
+                (self.record, !running),
+                (self.language, !running),
+                (self.subtitles, !file),
+                (self.copy, has_text && (!file || !running)),
+                (self.txt, !running && has_text),
+                (self.srt, !running && has_text),
+            ] {
+                let _ = EnableWindow(control, enabled);
+            }
+            BANNER.set((self.status.0 as usize, self.banner.kind));
+            for control in [
+                self.window,
+                self.tab_live,
+                self.tab_file,
+                self.record,
+                self.status,
+                self.mic_toggle,
+            ] {
+                let _ = InvalidateRect(Some(control), None, control == self.window);
+            }
         }
         self.scroll_button();
     }
 
-    /// The transcript viewport stays fixed when the end button appears or disappears.
+    pub(super) fn banner_visible(&self) -> bool {
+        if self.tab == Tab::File {
+            return self.job.is_some() || self.banner.kind != Kind::Neutral;
+        }
+        self.banner.kind != Kind::Neutral
+            || self.banner.detail.is_some()
+            || self.banner.actions.iter().any(Option::is_some)
+    }
+
     pub(super) fn scroll_button(&self) {
-        // SAFETY: read-only queries on live controls.
+        // SAFETY: all focus and visibility operations refer to this thread's live children.
         unsafe {
-            let visible = !self.at_end() && unsafe_text_len(self.edit) != 0;
+            let visible = chat_view::scrolled_up(self.edit);
             if !visible && GetFocus() == self.end {
                 let _ = SetFocus(Some(self.edit));
             }

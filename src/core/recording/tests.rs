@@ -22,33 +22,42 @@ fn delayed_and_unequal_packets_keep_offsets_on_the_same_clock() {
     mic.packet(at(6), &[8000, 2400]);
     drop((speaker, mic));
     let mut block = [0; 16];
-    assert_eq!(mixer.poll(at(20), 0, &mut block), Some(8));
-    assert_eq!(&block[..8], &[0, 300, 300, 900, 900, 600, 900, 1200]);
-    assert_eq!(mixer.poll(at(20), 0, &mut block), None);
+    assert_eq!(mixer.poll(at(20), &mut block), Some(8));
+    assert_eq!(&block[..8], &[0, 800, 800, 2400, 2400, 1600, 2400, 3200]);
+    assert_eq!(mixer.poll(at(20), &mut block), None);
 }
 
 #[test]
-fn simultaneous_full_scale_pcm_has_headroom_and_no_wrap() {
+fn mix_preserves_solo_level_and_limits_overlap_without_wrap() {
     let (mut speaker, mut mic, mut mixer) = mixer();
-    speaker.packet(at(0), &[i16::MAX, i16::MIN]);
-    mic.packet(at(0), &[i16::MAX, i16::MIN]);
-    let mut block = [0; 2];
-    assert_eq!(mixer.poll(at(2), 0, &mut block), Some(2));
-    assert_eq!(block, [24575, -24576]);
+    speaker.packet(at(0), &[i16::MAX, i16::MIN, 20_000, 0]);
+    mic.packet(at(0), &[i16::MAX, i16::MIN, 0, -25_000]);
+    let mut block = [0; 4];
+    assert_eq!(mixer.poll(at(4), &mut block), Some(4));
+    assert_eq!(block, [i16::MAX, i16::MIN, 20_000, -25_000]);
+    assert!((29_000..30_000).contains(&mix(20_000, 20_000)));
+    assert_eq!(mix(2000, 3000), 5000);
+    assert_eq!(mix(20_000, -25_000), -5000);
 }
 
 #[test]
-fn mid_packet_mute_preserves_earlier_mic_and_continuous_speaker() {
+fn repeated_mid_packet_mute_rejoins_at_the_original_time_without_shifting_speaker() -> Result<(), ()>
+{
     let (mut speaker, mut mic, mut mixer) = mixer();
-    speaker.packet(at(0), &[800; 6]);
-    mic.packet(at(0), &[1600; 6]);
-    let mut head = [0; 2];
-    assert_eq!(mixer.poll(at(2), 0, &mut head), Some(2));
-    assert_eq!(head, [900, 900]);
-    drop(mic);
-    let mut tail = [0; 4];
-    assert_eq!(mixer.poll(at(6), at(3), &mut tail), Some(4));
-    assert_eq!(tail, [900, 300, 300, 300]);
+    speaker.packet(at(0), &[800; 8]);
+    let mut gate = crate::core::mic_gate::MicGate::default();
+    for n in [2, 4, 5, 7] {
+        gate.toggle(at(n));
+    }
+    gate.send(at(0), at(8), &[1600; 8], |time, pcm| {
+        mic.packet(time, pcm);
+        Ok::<_, ()>(())
+    })?;
+    drop((speaker, mic));
+    let mut block = [0; 8];
+    assert_eq!(mixer.poll(at(8), &mut block), Some(8));
+    assert_eq!(block, [2400, 2400, 800, 800, 2400, 800, 800, 2400]);
+    Ok(())
 }
 
 #[test]
@@ -57,13 +66,13 @@ fn missing_mic_does_not_delay_or_truncate_speaker() {
     drop(mic);
     speaker.packet(at(0), &[800; 4]);
     let mut block = [0; 4];
-    assert_eq!(mixer.poll(at(4), 0, &mut block), Some(4));
-    assert_eq!(block, [300; 4]);
+    assert_eq!(mixer.poll(at(4), &mut block), Some(4));
+    assert_eq!(block, [800; 4]);
     speaker.packet(at(4), &[1600; 4]);
     drop(speaker);
-    assert_eq!(mixer.poll(at(8), 0, &mut block), Some(4));
-    assert_eq!(block, [600; 4]);
-    assert_eq!(mixer.poll(at(8), 0, &mut block), None);
+    assert_eq!(mixer.poll(at(8), &mut block), Some(4));
+    assert_eq!(block, [1600; 4]);
+    assert_eq!(mixer.poll(at(8), &mut block), None);
 }
 
 #[test]
@@ -71,13 +80,13 @@ fn stalled_source_cannot_shift_speaker_or_end_recording_on_late_arrival() {
     let (mut speaker, mut mic, mut mixer) = mixer();
     speaker.packet(at(0), &[800; 4]);
     let mut block = [0; 4];
-    assert_eq!(mixer.poll(at(16_000), 0, &mut block), Some(4));
-    assert_eq!(block, [300; 4]);
+    assert_eq!(mixer.poll(at(16_000), &mut block), Some(4));
+    assert_eq!(block, [800; 4]);
     mic.packet(at(0), &[24_000; 3]); // completely stale
     mic.packet(at(2), &[1600; 4]); // last two samples still fit
     speaker.packet(at(4), &[2400; 4]);
-    assert_eq!(mixer.poll(at(16_000), 0, &mut block), Some(4));
-    assert_eq!(block, [1500, 1500, 900, 900]);
+    assert_eq!(mixer.poll(at(16_000), &mut block), Some(4));
+    assert_eq!(block, [4000, 4000, 2400, 2400]);
 }
 
 #[test]
@@ -86,12 +95,12 @@ fn long_clock_jump_is_bounded_per_poll_and_a_delayed_packet_still_fits() {
     // One hour of silence becomes one 100 ms block, not an hour of encoding.
     let mut block = [1; 1600];
     let now = at(3600 * 16_000);
-    assert_eq!(mixer.poll(now, 0, &mut block), Some(1600));
+    assert_eq!(mixer.poll(now, &mut block), Some(1600));
     assert_eq!(block, [0; 1600]);
     speaker.packet(at(1601), &[800]);
     drop(mic);
-    assert_eq!(mixer.poll(now, 0, &mut block), Some(1600));
-    assert_eq!(block[0..3], [0, 300, 0]);
+    assert_eq!(mixer.poll(now, &mut block), Some(1600));
+    assert_eq!(block[0..3], [0, 800, 0]);
 }
 
 #[test]
@@ -102,12 +111,32 @@ fn recording_queue_survives_fifteen_seconds_of_writer_stall_and_bounds_overload(
     }
     assert!(!mixer.overflowed());
     let mut block = [0; 1600];
-    assert_eq!(mixer.poll(at(250_000), 0, &mut block), Some(1600));
-    assert_eq!(block, [300; 1600]);
+    assert_eq!(mixer.poll(at(250_000), &mut block), Some(1600));
+    assert_eq!(block, [800; 1600]);
     for n in 1500..1800 {
         s.packet(at(n * 160), &[800; 160]);
     }
     assert!(mixer.overflowed());
+}
+
+#[test]
+fn overflow_drops_only_full_queue_packets_and_keeps_later_pcm_in_sync() {
+    let (mut speaker, mut mic, mut mixer) = mixer();
+    let n = QUEUE as u64;
+    for at_sample in 0..n {
+        speaker.packet(at(at_sample), &[200]);
+    }
+    speaker.packet(at(n), &[999]);
+    assert!(mixer.overflowed());
+    mic.packet(at(n), &[123; 4]);
+    let mut prefix = [0; QUEUE];
+    assert_eq!(mixer.poll(at(n + 5), &mut prefix), Some(QUEUE));
+    assert_eq!(prefix, [200; QUEUE]);
+    speaker.packet(at(n + 2), &[80, 80]);
+    drop((speaker, mic));
+    let mut tail = [0; 4];
+    assert_eq!(mixer.poll(at(n + 5), &mut tail), Some(4));
+    assert_eq!(tail, [123, 123, 203, 203]);
 }
 
 fn unique_folder(label: &str) -> io::Result<PathBuf> {

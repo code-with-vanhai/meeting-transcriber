@@ -41,12 +41,14 @@ Get-ChildItem -LiteralPath $dir -Filter *.m4a | Where-Object FullName -NotIn $be
 3. Verify exactly one new `.m4a` includes both distinct markers, including a
    simultaneous section without audible clipping. Click **Tắt micro** while
    speaking; repeat both markers, verify only the output marker remains after
-   the click and the output has not shifted against the SRT. Check that the mic
-   cannot be re-enabled until the next run. Repeat using a mic with a different
-   device format (e.g. Bluetooth) and compare alignment again after 30 minutes.
-  Suspend and resume during another run; confirm the recording and transcript
-  continue if Windows keeps the endpoints. Repeat with Documents redirected
-  to a disposable slow volume, then verify the recorded markers after recovery.
+   the click and the output has not shifted against the SRT. Click **Bật micro**
+   and confirm a new local marker appears in both the file and transcript.
+   Repeat three times during continuous playback; spoken markers wholly inside
+   muted spans must appear in neither. The device remains open while muted.
+   Repeat using a different device format (e.g. Bluetooth) and compare alignment
+   again after 30 minutes. Suspend and resume during another run; confirm both
+   sources recover if Windows keeps the endpoints. Repeat with Documents on a
+   disposable slow volume and verify both source markers after recovery.
 4. Start with recording on and continue playing distinct speech for at least
    20 seconds. While still recording, run `Stop-Process -Id $app.Id -Force`.
    Open the newly created file from the listing in Windows Media Player. Verify
@@ -65,11 +67,13 @@ Get-ChildItem -LiteralPath $dir -Filter *.m4a | Where-Object FullName -NotIn $be
 
 ### Live recovery and controls
 
+- **Khung chat:** Compare ready, recording-off/on, muted, lost-mic/speaker, recording-error, stopped, missing-model and File states with C-01–C-16. At minimum size and 100/150/200% DPI, verify 16 DIP margin on both sides of the four-button row, disabled label contrast, dark/high-contrast text, and at least 120 DIP transcript room with a banner. Resize across monitors while capturing; verify long bubbles wrap and don't flicker. Scroll up during updates: content under the cursor stays put; **Về cuối** and End follow newest. Verify Tab, arrows, Home/End, PgUp/PgDn, Space, Shift+click/arrow, context copy, Ctrl+A/C, Ctrl+Shift+C and TXT share the same `Tôi:` attribution. Check repeated open/close and DPI moves for growth in GDI objects. Custom screen-reader list items are not implemented.
+- **Synthetic transcript (debug build only):** Run `cargo build --locked --features desktop` on Windows, then `$env:MEETING_TRANSCRIBER_CHAT_FIXTURE='1'; .\target\debug\meeting-transcriber.exe` in PowerShell. This opens 5,000 mixed-length sample lines with no capture or model loading. Remove the variable afterward. Use it for resize, tall bubble scrolling, selection, copying and GDI handle checks. The release ZIP does not include this fixture.
+
 - **UI not draining:** With speech playing to the selected output, hold the detached subtitle context menu open for 25 seconds. On dismissal, expect all finalized lines in order, only the current partial (if any), no overload, and recording still active. Repeat while dragging the main window. Compare export with the spoken fixture.
-- **Always on top:** Check initial checkbox against window stacking. Toggle off and on in the main window, then off and on from the subtitle context menu. Compare the checkbox, menu check mark and actual stacking against another app each time. Close the subtitles with ✕, verify the checkbox is disabled, then reopen and verify the persisted state.
 - **Quiet mic:** With the speaker idle, leave the mic enabled in a quiet room for several minutes. Check that memory does not rise steadily and idle CPU is lower than when speaking. Speak quietly after the pause; verify the first words, `Tôi:` and time alignment. Watch `mic_queued_ms` for growth with the speaker idle, and repeat with a Bluetooth mic if available.
 - **Endpoint before Start:** With Live already open, change the Windows default without touching the output selector. Start only on the endpoint displayed; if that endpoint disappeared, expect an error, not silent fallback. After a source-loss error with unsaved text, cancel the discard prompt and verify the error and transcript remain.
-- **Về cuối:** Scroll up while Live is adding lines. The round down-arrow button appears in a reserved strip centered below the transcript, without covering text or moving the viewport. Resize and select text, then click the button or press End. Check hover, press, keyboard focus and visibility in light, dark and high contrast.
+- **Phụ đề tách rời:** Compare C-17/C-18. Try the pin button and existing **Luôn trên cùng** context action; verify the original preference persists after reopening. Check min size, accented `Tôi:` prefix, zoom shortcuts and ellipsis on all three lines.
 - **Stop/close:** Stop normally during the last words and confirm they are finalized. Disconnect the output mid-sentence and check the stop warning and retained text. Disconnect just the mic in a separate run and check that speaker audio and text continue. Under overload or with a backlog on close, check prompt recovery and that finalized text is exportable. The grace period limits queued audio sent to ASR; an in-flight packet or final decode is not preempted.
 
 For backlog evidence, launch from PowerShell with a new metrics path for each

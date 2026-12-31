@@ -19,6 +19,16 @@ pub(super) struct Live {
     saved_audio: Option<PathBuf>,
     recording_error: Option<String>,
     mic_warning: Option<String>,
+    mic_muted: bool,
+    recording_gap: bool,
+    pub(super) model_missing: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MicStatus {
+    Enabled,
+    Muted,
+    Unavailable,
 }
 
 pub(super) struct Endpoint {
@@ -45,18 +55,59 @@ impl Ui {
             .and_then(|index| self.live.devices.get(index))
     }
 
-    pub(super) fn record_checked(&self) -> bool {
-        // SAFETY: the checkbox is owned by this UI thread.
-        unsafe { send(self.record, BM_GETCHECK, 0, 0) }.0 == BST_CHECKED.0 as isize
+    pub(super) fn mic_status(&self) -> Option<MicStatus> {
+        let Mode::Live {
+            mic_stop: Some(_), ..
+        } = &self.job.as_ref()?.mode
+        else {
+            return None;
+        };
+        if self.live.mic_warning.is_some() {
+            return Some(MicStatus::Unavailable);
+        }
+        Some(if self.live.mic_muted {
+            MicStatus::Muted
+        } else {
+            MicStatus::Enabled
+        })
     }
 
-    fn live_running_mic(&self, job: &Job) -> bool {
-        match job.mode {
-            Mode::Live { ref mic_stop, .. } => mic_stop
-                .as_ref()
-                .is_some_and(|stop| !stop.load(Ordering::Relaxed)),
-            Mode::File { .. } => false,
+    pub(super) fn toggle_live_mic(&mut self) {
+        if self
+            .mic_status()
+            .is_none_or(|status| status == MicStatus::Unavailable)
+        {
+            return;
         }
+        let Some(Job {
+            mode: Mode::Live { updates, .. },
+            stop,
+            ..
+        }) = &self.job
+        else {
+            return;
+        };
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let toggled = {
+            let mut gate = updates.mic_gate.lock().unwrap_or_else(|e| e.into_inner());
+            live_capture::now().map(|at| gate.toggle(at))
+        };
+        let Ok(enabled) = toggled else {
+            self.stop();
+            return;
+        };
+        self.live.mic_muted = !enabled;
+        self.partial[1] = None;
+        self.update_chat(Some(&format!(
+            "Micro {} lúc {}",
+            if enabled { "bật" } else { "tắt" },
+            clock(self.live_elapsed_ms().unwrap_or(0)),
+        )));
+        self.show_subtitles(self.partial_text());
+        self.live_show_banner();
+        self.layout(false);
     }
 
     /// Rescans render endpoints, keeping an explicit choice when it still exists.
@@ -99,20 +150,14 @@ impl Ui {
             }
             send(self.source, CB_SETCURSEL, select.unwrap_or(usize::MAX), 0);
         }
-        self.live_describe();
         self.controls();
         if self.job.is_none() {
             self.live_show_banner();
         }
     }
 
-    fn live_describe(&self) {
-        set(self.source_label, "Tiếng loa máy tính");
-    }
-
     pub(super) fn live_changed(&mut self) {
         self.live.chosen = self.live_selected().map(|e| e.id.clone());
-        self.live_describe();
         if self.job.is_none() {
             self.live_show_banner();
         }
@@ -133,8 +178,7 @@ impl Ui {
             .job
             .as_ref()
             .is_some_and(|job| job.stop.load(Ordering::Relaxed));
-        let mic =
-            running && !stopping && self.job.as_ref().is_some_and(|j| self.live_running_mic(j));
+        let mic = !stopping && self.mic_status() == Some(MicStatus::Enabled);
         let mut banner = if !self.has_devices() {
             Banner {
                 kind: Kind::Warning,
@@ -151,7 +195,7 @@ impl Ui {
                 detail: None,
                 actions: [None, None],
             }
-        } else if (mic || !running && self.live.lost_banner.is_none() && self.record_checked())
+        } else if (mic || !running && self.live.lost_banner.is_none() && self.record_on)
             && !(self.live_headphones() || self.live.headphones_dismissed)
         {
             Banner {
@@ -164,13 +208,7 @@ impl Ui {
                 ],
             }
         } else if running {
-            let mut banner = Banner::plain(if stopping {
-                "Đang dừng… giữ phần đã chép."
-            } else {
-                "● Đang thu… (Esc để dừng)"
-            });
-            banner.actions[0] = mic.then_some((Aux::MicOff, "Tắt micro"));
-            banner
+            Banner::plain("")
         } else if let Some(lost) = &self.live.lost_banner {
             lost.clone()
         } else {
@@ -181,14 +219,16 @@ impl Ui {
             })
         };
         if running && self.live.gaps != 0 {
-            banner
-                .text
-                .push_str(" · ! Thu âm gián đoạn; có thể thiếu một phần lời chép.");
+            banner_message(
+                &mut banner,
+                "! Thu âm gián đoạn; có thể thiếu một phần lời chép.",
+            );
         }
         if running {
             self.recording_banner(&mut banner, false);
         }
         self.apply_banner(banner);
+        self.live_card();
     }
 
     pub(super) fn live_begin(&mut self) {
@@ -197,7 +237,10 @@ impl Ui {
             return;
         };
         let id = endpoint.id.clone();
-        let record = self.record_checked();
+        if self.live.model_missing {
+            return;
+        }
+        let record = self.record_on;
         let mic_stop = record.then(|| Arc::new(AtomicBool::new(false)));
         let updates = Arc::new(worker::LiveUpdates::default());
         let mode = Mode::Live {
@@ -231,7 +274,9 @@ impl Ui {
         self.live.recording = false;
         self.live.saved_audio = None;
         self.live.recording_error = None;
+        self.live.recording_gap = false;
         self.live.mic_warning = None;
+        self.live.mic_muted = false;
         self.live.anchor = None;
         self.live.lost_banner = None;
         self.live.headphones_dismissed = false;
@@ -239,9 +284,7 @@ impl Ui {
         self.live.clock_second = None;
         self.source_path = Some(source);
         set(self.start, "Bắt đầu");
-        self.status("Đang tải mô hình…");
-        self.bar(None);
-        self.live_describe();
+        self.live_show_banner();
     }
 
     pub(super) fn recording_event(&mut self, update: recording::Update) {
@@ -254,45 +297,70 @@ impl Ui {
                 self.live.recording = false;
                 self.live.saved_audio = path;
                 self.live.recording_error = warning;
+                if self.live.recording_error.is_some() {
+                    self.chat_mark("Bản ghi âm dừng lúc");
+                }
             }
-            recording::Update::Unavailable(warning) => self.live.recording_error = Some(warning),
-            recording::Update::MicUnavailable(warning) => self.live.mic_warning = Some(warning),
+            recording::Update::Unavailable(warning) => {
+                self.live.recording_error = Some(warning);
+                self.chat_mark("Bản ghi âm dừng lúc");
+            }
+            recording::Update::MicUnavailable(warning) => {
+                self.live.mic_warning = Some(warning);
+                self.partial[1] = None;
+                self.chat_mark("Mất micro lúc");
+            }
+            recording::Update::Gap => {
+                self.live.recording_gap = true;
+                self.chat_mark("Bản ghi âm gián đoạn lúc");
+            }
         }
         self.live_show_banner();
     }
 
+    fn chat_mark(&self, text: &str) {
+        self.update_chat(Some(&format!(
+            "{text} {}",
+            clock(self.live_elapsed_ms().unwrap_or(0))
+        )));
+    }
+
     fn recording_banner(&self, banner: &mut Banner, finished: bool) {
-        if self.live.recording && !finished {
-            banner.text.push_str(" · Đang lưu bản ghi âm.");
+        if let Some(reason) = &self.live.recording_error {
+            let message = if self.live.saved_audio.is_some() {
+                "Chỉ lưu được một phần bản ghi âm."
+            } else if finished {
+                "Không lưu được bản ghi âm; chưa có tệp âm thanh nào được lưu."
+            } else {
+                "Không lưu được bản ghi âm; chưa có tệp âm thanh nào được lưu. Phần chép lời vẫn tiếp tục."
+            };
+            banner_message(banner, message);
+            append_detail(banner, reason);
         }
-        let recording_status = if self.live.saved_audio.is_some() {
-            "Chỉ lưu được một phần bản ghi âm."
-        } else {
-            "Không lưu được bản ghi âm."
-        };
-        for (message, reason) in [
-            (recording_status, self.live.recording_error.as_deref()),
-            (
-                "Micro không khả dụng; không thu giọng của bạn từ micro.",
-                self.live.mic_warning.as_deref(),
-            ),
-        ] {
-            if let Some(reason) = reason {
-                if !matches!(banner.kind, Kind::Error) {
-                    banner.kind = Kind::Warning;
-                }
-                if let Some(text) = banner.text.strip_prefix("✓ ") {
-                    banner.text = text.to_owned();
-                }
-                banner.text.push_str(" · ");
-                banner.text.push_str(message);
-                append_detail(banner, reason);
-            }
+        if let Some(reason) = &self.live.mic_warning {
+            banner_message(
+                banner,
+                if finished {
+                    "Micro không khả dụng; lời của bạn không được ghi và chép từ micro khi thiết bị mất."
+                } else {
+                    "Không dùng được micro. Vẫn đang thu âm thanh máy tính; lời của bạn sẽ không được chép."
+                },
+            );
+            append_detail(banner, reason);
         }
-        if let Some(path) = self.live.saved_audio.as_ref().filter(|_| finished) {
+        if self.live.recording_gap {
+            banner_message(
+                banner,
+                "! Bộ đệm bản ghi đã đầy; một đoạn âm thanh bị gián đoạn.",
+            );
+        }
+        if let Some(path) = self.live.saved_audio.as_ref() {
             if let Some(name) = path.file_name() {
+                if !banner.text.is_empty() {
+                    banner.text.push(' ');
+                }
                 banner.text.push_str(&format!(
-                    " Đã lưu {} trong Documents\\Meeting Transcriber.",
+                    "Đã lưu {} trong Documents\\Meeting Transcriber.",
                     name.to_string_lossy()
                 ));
             }
@@ -334,10 +402,72 @@ impl Ui {
             return;
         }
         self.live.clock_second = Some(second);
+        self.live_card();
+    }
+
+    fn live_card(&self) {
+        let Some(job) = &self.job else { return };
+        let Mode::Live { .. } = &job.mode else { return };
+        let elapsed = self.live_elapsed_ms().unwrap_or(0);
+        let action = if self.live.recording {
+            "Đang ghi"
+        } else {
+            "Đang chép lời"
+        };
+        let device = self
+            .live_selected()
+            .map_or("Loa máy tính", |e| e.name.as_str());
+        let language = match self.language() {
+            Language::English => "English",
+            Language::Vietnamese => "Tiếng Việt",
+        };
         set(
-            self.source_label,
-            &format!("Tiếng loa máy tính  ·  ● REC {}", clock(elapsed)),
+            self.run_label,
+            &format!("{action}  {}    {device} · {language}", clock(elapsed)),
         );
+        let hint = if job.stop.load(Ordering::Relaxed) {
+            "Đang dừng… giữ phần đã chép."
+        } else if self.live.recording_error.is_some() {
+            "Đang chép lời. Không lưu được bản ghi âm."
+        } else if !self.record_on {
+            "Không lưu bản ghi âm."
+        } else if self.live.anchor.is_none() && !self.live.recording {
+            "Đang tải mô hình…"
+        } else {
+            match self.mic_status() {
+                Some(MicStatus::Muted) => {
+                    "Đang lưu bản ghi âm. Micro đang tắt: lời của bạn không được ghi và chép."
+                }
+                Some(MicStatus::Unavailable) => "Đang ghi âm thanh máy tính.",
+                _ => "Đang lưu bản ghi âm, gồm micro của bạn.",
+            }
+        };
+        set(self.run_hint, hint);
+        set(
+            self.mic_toggle,
+            if self.mic_status() == Some(MicStatus::Muted) {
+                "Bật micro"
+            } else {
+                "Tắt micro"
+            },
+        );
+        COLORS.with(|c| {
+            c.borrow_mut().insert(
+                self.run_dot.0 as usize,
+                (
+                    Kind::Card,
+                    if self.live.recording {
+                        Kind::Error
+                    } else {
+                        Kind::Accent
+                    },
+                ),
+            );
+        });
+        // SAFETY: the status dot belongs to the live UI thread.
+        unsafe {
+            let _ = InvalidateRect(Some(self.run_dot), None, true);
+        }
     }
 
     pub(super) fn live_finish(&mut self, result: io::Result<()>, stopped: bool) {
@@ -356,12 +486,21 @@ impl Ui {
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound && self.live.clock_second.is_none() =>
             {
+                self.live.model_missing = error.to_string().starts_with("Thiếu mô hình");
                 self.fail(
-                    "Không mở được mô hình hoặc thiết bị âm thanh.",
+                    if self.live.model_missing {
+                        "Thiếu mô hình trong thư mục models cạnh ứng dụng."
+                    } else {
+                        "Không mở được thiết bị âm thanh."
+                    },
                     &error.to_string(),
-                )
+                );
+                self.live.lost_banner = Some(self.banner.clone());
             }
             Err(error) => {
+                if error.kind() == io::ErrorKind::NotConnected && !stopped {
+                    self.update_chat(Some(&format!("Dừng: mất thiết bị loa lúc {}", clock(at))));
+                }
                 let banner = Banner {
                     kind: Kind::Error,
                     text: if stopped {
@@ -369,8 +508,13 @@ impl Ui {
                             .into()
                     } else {
                         format!(
-                            "× Đã ngừng thu lúc {}. Nội dung được giữ lại; không tự thu lại.",
-                            clock(at)
+                            "× Đã ngừng thu lúc {}. {}Nội dung được giữ lại; không tự thu lại.",
+                            clock(at),
+                            if error.kind() == io::ErrorKind::NotConnected {
+                                "Thiết bị loa không còn khả dụng; "
+                            } else {
+                                ""
+                            },
                         )
                     },
                     detail: Some(error.to_string()),
@@ -380,7 +524,7 @@ impl Ui {
                 self.apply_banner(banner);
             }
             Ok(()) => self.success(if self.live.saved_audio.is_none() {
-                "✓ Đã dừng. Phần đã chép được giữ lại; chưa xuất tệp nào."
+                "Đã dừng. Phần đã chép được giữ lại; chưa xuất tệp nào."
             } else {
                 "✓ Đã dừng. Phần đã chép được giữ lại."
             }),
@@ -388,14 +532,27 @@ impl Ui {
         if self.live.saved_audio.is_some()
             || self.live.recording_error.is_some()
             || self.live.mic_warning.is_some()
+            || self.live.recording_gap
         {
             let mut banner = self.banner.clone();
             self.recording_banner(&mut banner, true);
             self.live.lost_banner = Some(banner.clone());
             self.apply_banner(banner);
         }
-        self.live_describe();
     }
+}
+
+fn banner_message(banner: &mut Banner, message: &str) {
+    if banner.kind != Kind::Error {
+        banner.kind = Kind::Warning;
+    }
+    if let Some(text) = banner.text.strip_prefix("✓ ") {
+        banner.text = text.to_owned();
+    }
+    if !banner.text.is_empty() {
+        banner.text.push_str(" · ");
+    }
+    banner.text.push_str(message);
 }
 
 fn append_detail(banner: &mut Banner, text: &str) {
@@ -448,6 +605,10 @@ impl Ui {
     }
 
     pub(super) fn partial_text(&self) -> &str {
-        self.partial.as_ref().map_or("", |c| c.text.as_str())
+        self.partial
+            .iter()
+            .flatten()
+            .next()
+            .map_or("", |c| c.text.as_str())
     }
 }

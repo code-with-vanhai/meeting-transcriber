@@ -57,8 +57,9 @@ never downloads them.
   Closing or discarding the transcript does not delete saved audio. An
   audio-write error does not stop transcription.
 - With recording enabled, microphone speech is transcribed as **Tôi**.
-  **Tắt micro** stops microphone capture for the rest of the session; the
-  selected output continues. A missing or disconnected mic is reported
+  **Tắt micro** excludes microphone audio from the recording and transcript.
+  **Bật micro** resumes it in the same session; the selected output continues.
+  A missing or disconnected mic is reported
   without stopping the selected output. Headphones reduce echo in the
   recording and duplicate speech in the transcript; there is no echo cancellation.
 - **Dừng** or **Esc** stops; model loading or a current inference operation may
@@ -66,8 +67,12 @@ never downloads them.
   switching inputs or silently skipping audio. Live sessions stop at eight
   hours or about 2 MiB of transcript, whichever is first. Copy final text or
   save TXT (UTF-8 with BOM) or SRT.
+- Scroll up to pause following the newest lines in the chat transcript. Press
+  **End** in the transcript or select **Về cuối** to resume. Ctrl+C copies
+  selected bubbles (or the whole transcript without a selection); Ctrl+Shift+C
+  always copies the whole transcript.
 - Use **Phụ đề tách rời** for a separate subtitle window; closing it does not
-  stop capture.
+  stop capture. Toggle **Luôn trên cùng** in that window.
 
 See [the Windows validation protocol](docs/windows-validation.md).
 

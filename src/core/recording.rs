@@ -72,10 +72,14 @@ impl Input {
                 time,
                 samples: samples.to_vec(),
             }) {
-                if let Some(flag) = &self.overflow {
-                    flag.store(matches!(error, TrySendError::Full(_)), Ordering::Release);
+                match error {
+                    TrySendError::Full(_) => {
+                        if let Some(flag) = &self.overflow {
+                            flag.store(true, Ordering::Release);
+                        }
+                    }
+                    TrySendError::Disconnected(_) => self.sender = None,
                 }
-                self.sender = None;
             }
         }
     }
@@ -164,13 +168,8 @@ impl Mixer {
 
     // At most one caller-sized PCM block per poll. The clock is sampled before
     // inspecting the queues, so delayed packets cannot shift committed audio.
-    pub(crate) fn poll(&mut self, now: u64, mute_at: u64, block: &mut [i16]) -> Option<usize> {
+    pub(crate) fn poll(&mut self, now: u64, block: &mut [i16]) -> Option<usize> {
         let idle = sample_at(self.origin, now.saturating_sub(SILENCE_GUARD));
-        let mic_end = if mute_at == 0 {
-            u64::MAX
-        } else {
-            sample_at(self.origin, mute_at)
-        };
         let mut written = 0;
         while written < block.len() {
             let speaker = self.speaker.limit(self.origin, self.cursor, idle);
@@ -178,8 +177,7 @@ impl Mixer {
             if self.speaker.closed && self.mic.closed {
                 return (written != 0).then_some(written);
             }
-            // Never render future PCM: a mute click can race this poll but
-            // cannot predate the clock sampled before reading the mute cutoff.
+            // Capture timestamps can lead QPC briefly; do not fill ahead of it.
             let limit = speaker.min(mic).min(sample_at(self.origin, now));
             let count = limit
                 .saturating_sub(self.cursor)
@@ -188,14 +186,10 @@ impl Mixer {
                 break;
             }
             for dst in &mut block[written..written + count] {
-                let speaker = self.speaker.sample(self.cursor);
-                let mic = if self.cursor < mic_end {
-                    self.mic.sample(self.cursor)
-                } else {
-                    0
-                };
-                // Fixed gain leaves headroom even for two in-phase full-scale sources.
-                *dst = ((speaker + mic) * 3 / 8) as i16;
+                *dst = mix(
+                    self.speaker.sample(self.cursor),
+                    self.mic.sample(self.cursor),
+                );
                 self.cursor += 1;
             }
             written += count;
@@ -208,6 +202,21 @@ impl Mixer {
             .iter()
             .any(|source| source.inbox.overflow.load(Ordering::Acquire))
     }
+}
+
+// A memoryless soft knee for loud same-polarity overlap. A single source and
+// ordinary-level overlap stay bit-exact. No shared gain envelope or wrap.
+fn mix(a: i32, b: i32) -> i16 {
+    const KNEE: i32 = 24_576;
+    let sum = a + b;
+    let excess = sum.abs() - KNEE;
+    if excess <= 0 || a == 0 || b == 0 || a.signum() != b.signum() {
+        return sum as i16;
+    }
+    let ceiling = if sum < 0 { 32_768 } else { 32_767 };
+    let room = ceiling - KNEE;
+    let compressed = KNEE + excess * room / (excess + room);
+    (sum.signum() * compressed.max(a.abs()).max(b.abs())) as i16
 }
 
 pub(crate) struct Output {

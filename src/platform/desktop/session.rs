@@ -52,13 +52,15 @@ impl Ui {
         }
         self.live.lost_banner = None;
         self.cues.clear();
-        self.partial = None;
-        self.show_partial(None);
-        set(self.edit, "");
+        self.partial = [None, None];
+        self.chat_tab = self.tab;
+        chat_view::reset(self.edit);
+        self.show_subtitles("");
         self.unsaved = false;
         self.expanded = false;
         self.job = Some(Job { inbox, stop, mode });
         self.controls();
+        self.layout(false);
         // SAFETY: stop is now enabled and belongs to this UI thread.
         unsafe {
             let _ = SetFocus(Some(self.stop));
@@ -151,7 +153,6 @@ impl Ui {
                     self.live_event(update.elapsed, update.gaps);
                     if !update.finals.is_empty() {
                         let first = self.cues.is_empty();
-                        self.append(&desktop_text(&update.finals, false));
                         self.cues.extend(update.finals);
                         self.unsaved = true;
                         if first {
@@ -169,8 +170,16 @@ impl Ui {
                 _ => {}
             }
         }
-        if let Some(partial) = latest {
-            self.show_partial(partial);
+        if let Some(mut partial) = latest {
+            if matches!(
+                self.mic_status(),
+                Some(live::MicStatus::Muted | live::MicStatus::Unavailable)
+            ) {
+                partial[1] = None;
+            }
+            self.partial = partial;
+            self.update_chat(None);
+            self.show_subtitles(self.partial_text());
         }
     }
 
@@ -182,8 +191,8 @@ impl Ui {
         let total = duration.filter(|&total| elapsed <= total);
         let overrun = total.is_none() && duration.take().is_some();
         if !cues.is_empty() {
-            self.append(&desktop_text(&cues, false));
             self.cues.extend(cues);
+            self.update_chat(None);
             self.unsaved = true;
             self.controls();
         }
@@ -214,21 +223,16 @@ impl Ui {
     /// Applies the worker's final list without rewriting or reordering lines
     /// already shown: only a suffix is appended when the prefix matches.
     fn settle(&mut self, finals: &[Cue]) {
-        self.show_partial(None);
-        self.partial = None;
+        self.partial = [None, None];
         match desktop_text_suffix(&self.cues, finals) {
-            Some(extra) if !extra.is_empty() => {
-                self.cues.extend(extra.iter().cloned());
-                let text = desktop_text(extra, false);
-                self.append(&text);
-            }
-            Some(_) => {}
+            Some(extra) => self.cues.extend(extra.iter().cloned()),
             None => {
-                set(self.edit, &desktop_text(finals, false));
                 self.cues = finals.to_vec();
-                self.scroll_end();
+                chat_view::reset(self.edit);
             }
         }
+        self.update_chat(None);
+        self.show_subtitles("");
         self.unsaved = !self.cues.is_empty();
     }
 
@@ -241,6 +245,7 @@ impl Ui {
             self.finish_file(result, stopped);
         }
         self.controls();
+        self.layout(false);
         if std::mem::take(&mut self.closing) {
             self.close();
         }
@@ -293,76 +298,14 @@ impl Ui {
         }
     }
 
-    pub(super) fn append(&self, text: &str) {
-        let wide: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: synchronous edit messages; the wide buffer outlives EM_REPLACESEL.
-        unsafe {
-            let (a, b) = selection(self.edit);
-            let line = send(self.edit, EM_GETFIRSTVISIBLELINE, 0, 0).0;
-            let at_end = self.at_end();
-            send(self.edit, WM_SETREDRAW, 0, 0);
-            let len = unsafe_text_len(self.edit);
-            send(self.edit, EM_SETSEL, len, len as isize);
-            send(self.edit, EM_REPLACESEL, 0, wide.as_ptr() as isize);
-            if a != b || !at_end {
-                send(self.edit, EM_SETSEL, a as usize, b as isize);
-                let current = send(self.edit, EM_GETFIRSTVISIBLELINE, 0, 0).0;
-                send(self.edit, EM_LINESCROLL, 0, line - current);
-            } else {
-                send(self.edit, EM_SCROLLCARET, 0, 0);
-            }
-            send(self.edit, WM_SETREDRAW, 1, 0);
-            let _ = InvalidateRect(Some(self.edit), None, true);
-        }
-    }
-
-    pub(super) fn at_end(&self) -> bool {
-        // SAFETY: read-only scroll query on a live control.
-        unsafe {
-            let mut scroll = SCROLLINFO {
-                cbSize: size_of::<SCROLLINFO>() as u32,
-                fMask: SIF_ALL,
-                ..Default::default()
-            };
-            GetScrollInfo(self.edit, SB_VERT, &mut scroll).is_err()
-                || i64::from(scroll.nPos) + i64::from(scroll.nPage) > i64::from(scroll.nMax)
-        }
-    }
-
-    pub(super) fn scroll_end(&self) {
-        // SAFETY: all edit operations are synchronous and use scalar arguments.
-        unsafe {
-            let len = unsafe_text_len(self.edit);
-            send(self.edit, EM_SETSEL, len, len as isize);
-            send(self.edit, EM_SCROLLCARET, 0, 0);
-        }
+    pub(super) fn update_chat(&self, event: Option<&str>) {
+        chat_view::update(self.edit, self.chat_tab, &self.cues, &self.partial, event);
         self.scroll_button();
     }
 
-    /// Partial box and subtitle line, replaced in place and never scrolling.
-    pub(super) fn show_partial(&mut self, partial: Option<Cue>) {
-        let now = Instant::now();
-        let text = match &partial {
-            Some(cue) => cue.text.clone(),
-            None => String::new(),
-        };
-        if let Some(at) = self.partial_at {
-            if partial.is_some() && now.duration_since(at).as_millis() < 250 {
-                return;
-            }
-        }
-        self.partial_at = Some(now);
-        self.partial = partial;
-        let running = self.job.is_some();
-        set(
-            self.partial_box,
-            if text.is_empty() && running {
-                "đang nhận…"
-            } else {
-                &text
-            },
-        );
-        self.show_subtitles(&text);
+    pub(super) fn scroll_end(&self) {
+        chat_view::end(self.edit);
+        self.scroll_button();
     }
 
     pub(super) fn show_subtitles(&self, partial: &str) {
@@ -387,26 +330,35 @@ impl Ui {
     }
 
     pub(super) fn apply_banner(&mut self, banner: Banner) {
-        let relayout = self.expanded
-            || banner.detail.is_some()
-            || self.banner.detail.is_some()
+        let visible = self.banner_visible();
+        let relayout = self.banner.kind != banner.kind
+            || self.banner.detail.is_some() != banner.detail.is_some()
             || self.banner.actions.map(|a| a.map(|x| x.0 as u8))
                 != banner.actions.map(|a| a.map(|x| x.0 as u8));
-        self.expanded = false;
+        if banner.detail.is_none() {
+            self.expanded = false;
+        }
         self.banner = banner;
         let title = self.banner.text.clone();
         set(self.status, &title);
         if let Some(detail) = &self.banner.detail {
             set(self.error_text, detail);
         }
-        set(self.details, "Chi tiết");
+        set(
+            self.details,
+            if self.expanded {
+                "Thu gọn"
+            } else {
+                "Chi tiết"
+            },
+        );
         for (index, control) in [self.aux1, self.aux2].into_iter().enumerate() {
             if let Some((_, label)) = self.banner.actions[index] {
                 set(control, label);
             }
         }
         self.controls();
-        if relayout {
+        if relayout || visible != self.banner_visible() {
             self.layout(false);
         }
     }
