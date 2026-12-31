@@ -31,7 +31,9 @@ use windows::{
 };
 
 use super::{now, sessions, Apartment};
-use crate::core::teams_mic::{parse, Call, Endpoints, Reading, Signal, Source, State, LIMIT};
+use crate::core::teams_mic::{
+    parse, Call, EndpointObservation, Endpoints, Reading, Signal, Source, State, LIMIT,
+};
 
 const PERIOD: Duration = Duration::from_millis(100);
 const HISTORY: usize = 32;
@@ -105,13 +107,13 @@ fn poll(shared: &Shared) {
     let mut uia = None;
     let mut enumerator = None;
     let mut endpoints = Endpoints::default();
-    let mut current: Option<Arc<str>> = None;
     while !shared.stop.load(Relaxed) {
         let tick = Instant::now();
         let Ok(start) = now() else { return };
-        let mut observed = None;
+        let mut observed = EndpointObservation::Incomplete;
         let state = match sessions::teams_pids() {
             Ok(pids) if pids.is_empty() => {
+                observed = EndpointObservation::Teams(Vec::new());
                 call.sample(false, Signal::default(), Signal::default(), Some(false))
             }
             Ok(pids) => {
@@ -127,7 +129,7 @@ fn poll(shared: &Shared) {
                             call.observe();
                         }
                         if complete {
-                            observed = Some(ids);
+                            observed = EndpointObservation::Teams(ids);
                         }
                         (active || complete).then_some(active)
                     }
@@ -147,10 +149,8 @@ fn poll(shared: &Shared) {
             }
             Err(_) => State::Unknown,
         };
-        let mut default = None;
         if state == State::Outside {
-            endpoints.choose(Vec::new(), None);
-            default = enumerator
+            let default = enumerator
                 .get_or_insert_with(super::enumerator)
                 .as_ref()
                 .ok()
@@ -162,30 +162,22 @@ fn poll(shared: &Shared) {
                             .ok()?;
                     super::device_id(&endpoint).ok()
                 });
-            if default.is_none() {
+            observed = if let Some(id) = default {
+                EndpointObservation::Default(id)
+            } else {
                 enumerator = None;
-            }
-        }
-        let route = if state == State::Outside {
-            default.as_deref()
-        } else {
-            observed.and_then(|ids| endpoints.choose(ids, current.as_deref()))
-        };
-        if route != current.as_deref() {
-            current = route.map(Arc::from);
+                EndpointObservation::Incomplete
+            };
         }
         let Ok(end) = now() else { return };
-        let state = if end.saturating_sub(start) > LIMIT
-            || (current.is_none() && matches!(state, State::Live | State::Outside))
-        {
-            State::Unknown
-        } else {
-            state
-        };
+        if end.saturating_sub(start) > LIMIT {
+            observed = EndpointObservation::Incomplete;
+        }
+        let state = endpoints.observe(observed, state);
         if let Ok(mut snapshot) = shared.snapshot.lock() {
-            if snapshot.route != current {
-                snapshot.route.clone_from(&current);
-                snapshot.generation += 1;
+            if snapshot.generation != endpoints.generation() {
+                snapshot.route = endpoints.route().cloned();
+                snapshot.generation = endpoints.generation();
                 snapshot.readings.clear();
             }
             if snapshot.readings.len() == HISTORY {

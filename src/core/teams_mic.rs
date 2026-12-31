@@ -1,4 +1,6 @@
 //! Read-only Teams mic policy, independent of the Windows providers.
+use std::{borrow::Cow, sync::Arc};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Label {
     Live,
@@ -128,20 +130,62 @@ impl Call {
 // maximum span of a usable bracket, both on the WASAPI 100 ns clock.
 pub(crate) const LIMIT: u64 = 4_500_000;
 
+pub(crate) enum EndpointObservation {
+    Incomplete,
+    Default(String),
+    Teams(Vec<String>),
+}
+
 #[derive(Default)]
 pub(crate) struct Endpoints {
     // Older endpoints precede endpoints first seen active on a later poll.
     active: Vec<String>,
+    route: Option<Arc<str>>,
+    generation: u64,
 }
 
 impl Endpoints {
-    pub fn choose(&mut self, mut observed: Vec<String>, current: Option<&str>) -> Option<&str> {
-        self.active.retain(|id| observed.contains(id));
-        observed.retain(|id| !self.active.contains(id));
-        self.active.extend(observed);
+    pub fn route(&self) -> Option<&Arc<str>> {
+        self.route.as_ref()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn observe(&mut self, observation: EndpointObservation, state: State) -> State {
+        let route = match observation {
+            EndpointObservation::Incomplete => return State::Unknown,
+            EndpointObservation::Default(id) => {
+                self.active.clear();
+                Some(Cow::Owned(id))
+            }
+            EndpointObservation::Teams(observed) => {
+                Self::choose(&mut self.active, observed, self.route.as_deref()).map(Cow::Borrowed)
+            }
+        };
+        if route.as_deref() != self.route.as_deref() {
+            self.route = route.as_deref().map(Arc::from);
+            self.generation += 1;
+        }
+        if self.route.is_none() && matches!(state, State::Live | State::Outside) {
+            State::Unknown
+        } else {
+            state
+        }
+    }
+
+    fn choose<'a>(
+        active: &'a mut Vec<String>,
+        mut observed: Vec<String>,
+        current: Option<&str>,
+    ) -> Option<&'a str> {
+        active.retain(|id| observed.contains(id));
+        observed.retain(|id| !active.contains(id));
+        active.extend(observed);
         current
-            .and_then(|id| self.active.iter().find(|active| *active == id))
-            .or_else(|| self.active.last())
+            .and_then(|id| active.iter().find(|active| *active == id))
+            .or_else(|| active.last())
             .map(String::as_str)
     }
 }
@@ -294,11 +338,14 @@ mod tests {
 
     #[test]
     fn keeps_join_endpoint_in_run2_until_only_the_array_remains_and_follows_changes() {
-        let mut endpoints = Endpoints::default();
+        let mut active = Vec::new();
         let mut pick = |ids: &[&str], current| {
-            endpoints
-                .choose(ids.iter().map(|id| (*id).to_owned()).collect(), current)
-                .map(str::to_owned)
+            Endpoints::choose(
+                &mut active,
+                ids.iter().map(|id| (*id).to_owned()).collect(),
+                current,
+            )
+            .map(str::to_owned)
         };
         assert_eq!(pick(&["jack"], None).as_deref(), Some("jack")); // 41.690
         assert_eq!(
@@ -309,6 +356,40 @@ mod tests {
         assert_eq!(pick(&["array"], Some("jack")).as_deref(), Some("array")); // 53.320
         assert_eq!(pick(&["usb"], Some("array")).as_deref(), Some("usb"));
         assert_eq!(pick(&[], Some("usb")), None); // left
+    }
+
+    #[test]
+    fn incomplete_observations_preserve_route_and_generation_but_never_admit_audio() {
+        use EndpointObservation::{Default, Incomplete, Teams};
+        use State::{Ended, Live, Outside, Unknown};
+
+        let mut endpoint = Endpoints::default();
+        for (observation, state, route, generation, expected) in [
+            (Incomplete, Live, None, 0, Unknown),
+            (Default("jack".into()), Outside, Some("jack"), 1, Outside),
+            (Incomplete, Outside, Some("jack"), 1, Unknown),
+            (
+                Teams(vec!["jack".into(), "array".into()]),
+                Live,
+                Some("jack"),
+                1,
+                Live,
+            ),
+            (Incomplete, Live, Some("jack"), 1, Unknown),
+            (
+                Teams(vec!["jack".into(), "array".into()]),
+                Live,
+                Some("jack"),
+                1,
+                Live,
+            ),
+            (Teams(vec!["array".into()]), Live, Some("array"), 2, Live),
+            (Teams(vec![]), Ended, None, 3, Ended),
+        ] {
+            assert_eq!(endpoint.observe(observation, state), expected);
+            assert_eq!(endpoint.route().map(AsRef::as_ref), route);
+            assert_eq!(endpoint.generation(), generation);
+        }
     }
 
     #[test]
