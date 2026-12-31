@@ -16,6 +16,7 @@ use windows::{
 
 const KEY: PCWSTR = w!("Software\\MeetingTranscriber");
 pub(super) const TAB: PCWSTR = w!("Tab");
+pub(super) const RECORD: PCWSTR = w!("RecordAudio");
 pub(super) const SUB_X: PCWSTR = w!("SubtitleX");
 pub(super) const SUB_Y: PCWSTR = w!("SubtitleY");
 pub(super) const SUB_W: PCWSTR = w!("SubtitleWidth");

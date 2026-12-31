@@ -11,11 +11,13 @@ use std::{
 
 use tinyasr::Event as AsrEvent;
 
+use super::super::recording;
 use super::{load, Event, LiveUpdates};
 use crate::{
     core::{
         live_delivery::{capture_result, drain_tail, preserve_tail, stop_microphone, Update},
         live_time::{AudioBudget, Timeline},
+        recording::{arm, Input, Request},
         Cue,
     },
     platform::{
@@ -58,6 +60,7 @@ impl<'scope> Channel<'scope> {
         stop: &'scope AtomicBool,
         queued: &'scope AudioBudget,
         wake: &'scope SyncSender<()>,
+        mut recording: Input,
     ) -> Self {
         let (send, inbox) = mpsc::sync_channel(QUEUE);
         let handle = scope.spawn(move || {
@@ -80,6 +83,7 @@ impl<'scope> Channel<'scope> {
                         }
                     }
                 })?;
+                recording.packet(time, samples);
                 let _ = wake.try_send(());
                 Ok(())
             });
@@ -308,8 +312,9 @@ pub(in crate::platform::desktop) fn run_live(
     stop: &AtomicBool,
     tx: &SyncSender<Event>,
     updates: &LiveUpdates,
+    recording: Option<Request>,
 ) {
-    let result = recognize(id, mic, lang, stop, updates);
+    let result = recognize(id, mic, lang, stop, updates, recording, tx);
     let (cues, result, user_stopped) =
         result.unwrap_or_else(|error| (Vec::new(), Err(error), false));
     let _ = tx.send(Event::Finished(cues, result, user_stopped));
@@ -323,6 +328,8 @@ fn recognize(
     lang: Language,
     stop: &AtomicBool,
     updates: &LiveUpdates,
+    recording: Option<Request>,
+    tx: &SyncSender<Event>,
 ) -> io::Result<Outcome> {
     let models = load(lang)?;
     let mut metrics = Metrics::open()?;
@@ -339,8 +346,23 @@ fn recognize(
     let mut cues = Vec::new();
     let (wake, ready) = mpsc::sync_channel(1);
     let result = thread::scope(|scope| {
-        let speaker = Channel::start(scope, Some(id), stop, &speaker_queued, &wake);
-        let mut microphone = mic.map(|stop| Channel::start(scope, None, stop, &mic_queued, &wake));
+        let inputs = arm(recording, mic.is_some(), |request, inbox, mic_inbox| {
+            thread::Builder::new()
+                .name("recording".into())
+                .spawn_scoped(scope, move || {
+                    recording::run(request, origin, inbox, mic_inbox, tx)
+                })
+                .map(drop)
+        });
+        let (speaker_input, mic_input) = inputs.unwrap_or_else(|error| {
+            let _ = tx.send(Event::Recording(recording::Update::Unavailable(
+                error.to_string(),
+            )));
+            (Input::default(), Input::default())
+        });
+        let speaker = Channel::start(scope, Some(id), stop, &speaker_queued, &wake, speaker_input);
+        let mut microphone =
+            mic.map(|stop| Channel::start(scope, None, stop, &mic_queued, &wake, mic_input));
         let mut live = Live {
             updates,
             cues: &mut cues,

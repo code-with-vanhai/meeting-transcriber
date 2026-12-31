@@ -93,6 +93,9 @@ impl Ui {
                 self.show_error();
             }
             MIC => self.live_banner(),
+            RECORD if self.job.is_none() => {
+                settings::write(settings::RECORD, u32::from(self.record_checked()));
+            }
             AUX1 | AUX2 => {
                 let index = usize::from(id == AUX2);
                 if let Some((aux, _)) = self.banner.actions[index] {

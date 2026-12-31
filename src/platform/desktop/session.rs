@@ -156,6 +156,7 @@ impl Ui {
                     }
                     latest = Some(update.partial);
                 }
+                Event::Recording(update) if !file => self.recording_event(update),
                 Event::Finished(cues, result, stopped) => {
                     self.settle(&cues);
                     self.finish(result, stopped);

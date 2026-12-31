@@ -1,6 +1,6 @@
 # Meeting Transcriber
 
-Local Vietnamese or English transcription to TXT and SubRip. The Windows desktop app transcribes WAV/MP4 files or the sound playing on a selected Windows output device. It does not connect to Teams, detect language, identify speakers, or save raw live audio.
+Local Vietnamese or English transcription to TXT and SubRip. The Windows desktop app transcribes WAV/MP4 files or the sound playing on a selected Windows output device. It does not connect to Teams, detect language, or identify speakers. Live audio is never written to disk unless **Lưu bản ghi âm** is checked at Start.
 
 ## Provision TinyASR models once
 
@@ -44,6 +44,15 @@ never downloads them.
   other calls. Teams is not required. When Teams is active on one distinct
   endpoint the app recommends it; otherwise it recommends the default output.
   You can override the recommendation before recording.
+- **Lưu bản ghi âm** is off by default and remembers your choice. Check it
+  before **Bắt đầu** to save the captured speaker stream locally under
+  `Documents\Meeting Transcriber\live-YYYYMMDD-HHMM.m4a`. With the mic on,
+  there is a separate `-mic.m4a` on the same timeline. Existing files are never
+  overwritten; transcript export uses the same session name. Audio uses the
+  Windows AAC encoder (96 kbps per file, about 43 MB/hour plus container overhead).
+  Complete fragments are flushed about every two seconds of audio; an abrupt
+  shutdown can lose the in-progress tail. Closing or discarding the transcript
+  does not delete saved audio. An audio-write error does not stop transcription.
 - The microphone is off by default. Enable it before starting to transcribe the
   Windows default communications microphone separately. Use headphones to avoid
   picked-up speaker audio being transcribed again by the microphone.

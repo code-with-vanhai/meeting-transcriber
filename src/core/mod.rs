@@ -6,6 +6,8 @@ pub(crate) mod live_delivery;
 #[cfg(any(test, all(windows, feature = "desktop")))]
 pub(crate) mod live_time;
 #[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) mod recording;
+#[cfg(any(test, all(windows, feature = "desktop")))]
 pub(crate) mod source;
 #[cfg(all(windows, feature = "desktop"))]
 pub(crate) use export::{clock, desktop_srt, desktop_text, desktop_text_suffix};

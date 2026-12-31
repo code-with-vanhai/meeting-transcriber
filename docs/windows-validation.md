@@ -7,6 +7,53 @@ Run on Windows using the packaged EXE and the three locally provisioned model fi
 3. **Mic and device changes:** Start a new run with **Thêm micro của tôi**. Verify local speech is marked `(micro)` and that the speaker-echo warning is shown for a non-headphone output. Change the Windows default output, unplug/disable the selected output, then change/remove the mic in a new mic-on run. Check each stop/notice, retained finals, no silent switch and explicit restart. Restart Teams during a run without changing the output: silence alone should not stop the session, and audio on the same selected output should resume without starting a new capture.
 4. **30 minutes:** Use repeated speech plus silence, first with speaker only, then with mic if comparing both modes. Capture at least 20 clearly annotated speech intervals and note visible partial/final arrival using a screen recording or external stopwatch on the same time base. Measure first text from spoken onset and final from acoustic end. Report p95 for each, sample count, queue delay trend, errors, and speech omissions (include misses, not just successful timings). Targets: 1 s first text, 2 s final. Check the visible overload/source-loss state and exported finals if either occurs, and confirm no capture continues after stop/exit.
 
+### Optional Live recording
+
+In PowerShell, use the Documents known folder and take a baseline listing before
+each case. Use synthetic speech only, no simultaneous app instances.
+
+```powershell
+$docs = [Environment]::GetFolderPath('MyDocuments')
+$dir = Join-Path $docs 'Meeting Transcriber'
+$before = @(Get-ChildItem -LiteralPath $dir -Filter *.m4a -ErrorAction SilentlyContinue).FullName
+$app = Start-Process -FilePath .\MeetingTranscriber-Desktop.exe -PassThru
+# After Stop or the abrupt-close case, list the files created by this run:
+Get-ChildItem -LiteralPath $dir -Filter *.m4a | Where-Object FullName -NotIn $before
+```
+
+1. With a fresh preference, confirm **Lưu bản ghi âm** is unchecked. Start and
+   stop Live; no new audio file or folder if absent. Repeat the same fixtures on
+   baseline `0edd6300` and this build with the box off: three Live runs each;
+   compare missed phrases and timestamps, not one differing line. For a disk
+   audit, filter Process Monitor by the app PID and check that no audio or
+   temporary recording is created.
+2. Turn the box on with mic off. Start, verify the checkbox is locked and the
+   status says it is saving, speak/play markers separated by at least 10 seconds
+   of actual loopback idle, and repeat near the end of a 30-minute session.
+   Stop, export SRT, and confirm the displayed audio names/folder and export
+   basename. Open in the standard Windows Media Player and seek to the early
+   and late SRT ranges. Record the audible marker position minus its SRT
+   timestamp at each point and the change in offset; use source fixture marker
+   times to distinguish recognition boundary error from recording drift.
+   Restart twice within the same minute to verify exclusive naming. Reopen the
+   app and check the preference was remembered.
+3. Repeat with mic on and headphones. Verify `-mic.m4a` exists and each source
+   has its own audio with a shared start; compare cutoffs after **Tắt micro**.
+   Check Stop, Close with unsaved-text prompt, and endpoint removal separately.
+4. Start with recording on and continue playing distinct speech for at least
+   20 seconds. While still recording, run `Stop-Process -Id $app.Id -Force`.
+   Open the newly created file from the listing in Windows Media Player. Verify
+   it plays and seeks, and measure the missing tail against the fixture clock.
+   Repeat while the loopback endpoint is temporarily idle. Record player name
+   and version, last playable marker, and whether seeking still works.
+5. In an isolated test profile with no existing recording folder, deliberately
+   block folder creation with `New-Item -ItemType File -Path $dir -ErrorAction Stop`.
+   Start with recording checked; expect a warning, intelligible transcript and
+   no claim of a saved file. Remove only that test file afterward. If a disposable
+   restricted-volume Documents folder is available, also fill it after several
+   seconds and verify the saved prefix plays, transcription continues, and the
+   warning and saved path agree. Never fill a real user volume.
+
 ### Live recovery and controls
 
 - **UI not draining:** With speech playing to the selected output, hold the detached subtitle context menu open for 25 seconds. On dismissal, expect all finalized lines in order, only the current partial (if any), no overload, and recording still active. Repeat while dragging the main window. Compare export with the spoken fixture.

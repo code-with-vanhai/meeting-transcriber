@@ -4,6 +4,7 @@ mod dialogs;
 mod end_button;
 mod layout;
 mod live;
+mod recording;
 mod session;
 mod settings;
 mod subtitles;
@@ -86,6 +87,7 @@ const TABS_LIVE: usize = 121;
 const ZOOM_IN: usize = 122;
 const ZOOM_OUT: usize = 123;
 const ZOOM_RESET: usize = 124;
+const RECORD: usize = 125;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
@@ -160,6 +162,7 @@ pub(super) struct Ui {
     subtitles: HWND,
     topmost: HWND,
     mic: HWND,
+    record: HWND,
     language_label: HWND,
     language: HWND,
     start: HWND,
@@ -315,6 +318,12 @@ impl Ui {
         unsafe {
             send(self.language, CB_SETCURSEL, 0, 0);
             send(self.tabs, TCM_SETCURSEL, usize::from(tab == Tab::Live), 0);
+            send(
+                self.record,
+                BM_SETCHECK,
+                usize::from(settings::read(settings::RECORD) == Some(1)),
+                0,
+            );
         }
     }
 

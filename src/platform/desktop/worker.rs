@@ -28,6 +28,7 @@ pub(super) enum Event {
     Progress(u64, Vec<Cue>),
     /// Partial, new finals, elapsed ms and confirmed discontinuity count.
     Live(Update),
+    Recording(super::recording::Update),
     Finished(Vec<Cue>, io::Result<()>, bool),
 }
 

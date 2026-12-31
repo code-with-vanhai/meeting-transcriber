@@ -15,6 +15,9 @@ pub(super) struct Live {
     anchor: Option<(u64, u64)>,
     clock_second: Option<u64>,
     pub(super) export_srt: bool,
+    recording: usize,
+    saved_audio: Vec<PathBuf>,
+    recording_errors: Vec<String>,
 }
 
 pub(super) struct Endpoint {
@@ -44,6 +47,11 @@ impl Ui {
     fn live_mic_checked(&self) -> bool {
         // SAFETY: synchronous query of a live checkbox.
         unsafe { send(self.mic, BM_GETCHECK, 0, 0) }.0 == BST_CHECKED.0 as isize
+    }
+
+    pub(super) fn record_checked(&self) -> bool {
+        // SAFETY: the checkbox is owned by this UI thread.
+        unsafe { send(self.record, BM_GETCHECK, 0, 0) }.0 == BST_CHECKED.0 as isize
     }
 
     fn live_running_mic(&self, job: &Job) -> bool {
@@ -182,6 +190,9 @@ impl Ui {
                 .text
                 .push_str(" · ! Thu âm gián đoạn; có thể thiếu một phần lời chép.");
         }
+        if running {
+            self.recording_banner(&mut banner, false);
+        }
         self.apply_banner(banner);
     }
 
@@ -200,15 +211,34 @@ impl Ui {
             updates: Arc::clone(&updates),
         };
         let lang = self.language();
-        let name = format!("{}.txt", settings::live_name());
-        let source = settings::documents()
-            .map(|folder| folder.join(&name))
-            .unwrap_or_else(|| PathBuf::from(&name));
+        let stem = settings::live_name();
+        let name = format!("{stem}.txt");
+        let documents = settings::documents();
+        let source = documents
+            .as_ref()
+            .map_or_else(|| PathBuf::from(&name), |folder| folder.join(&name));
+        let recording = self
+            .record_checked()
+            .then(|| crate::core::recording::Request {
+                folder: documents.map(|dir| dir.join("Meeting Transcriber")),
+                stem,
+            });
         if !self.begin(mode, move |stop, tx| {
-            worker::run_live(&id, mic_stop.as_deref(), lang, stop, tx, &updates)
+            worker::run_live(
+                &id,
+                mic_stop.as_deref(),
+                lang,
+                stop,
+                tx,
+                &updates,
+                recording,
+            )
         }) {
             return;
         }
+        self.live.recording = 0;
+        self.live.saved_audio.clear();
+        self.live.recording_errors.clear();
         self.live.anchor = None;
         self.live.lost_banner = None;
         self.live.headphones_dismissed = false;
@@ -219,6 +249,65 @@ impl Ui {
         self.status("Đang tải mô hình…");
         self.bar(None);
         self.live_describe();
+    }
+
+    pub(super) fn recording_event(&mut self, update: recording::Update) {
+        match update {
+            recording::Update::Started { speaker } => {
+                self.live.recording += 1;
+                if let Some(path) = speaker {
+                    self.source_path = Some(path.with_extension("txt"));
+                }
+            }
+            recording::Update::Ended { path, warning } => {
+                self.live.recording -= 1;
+                self.live.saved_audio.extend(path);
+                self.live.recording_errors.extend(warning);
+            }
+            recording::Update::Unavailable(warning) => self.live.recording_errors.push(warning),
+        }
+        self.live_show_banner();
+    }
+
+    fn recording_banner(&self, banner: &mut Banner, finished: bool) {
+        if self.live.recording != 0 && !finished {
+            banner.text.push_str(" · Đang lưu bản ghi âm.");
+        }
+        if !self.live.recording_errors.is_empty() {
+            if !matches!(banner.kind, Kind::Error) {
+                banner.kind = Kind::Warning;
+            }
+            banner
+                .text
+                .push_str(" · Không lưu được toàn bộ bản ghi âm.");
+            let detail = banner.detail.get_or_insert_with(String::new);
+            for error in &self.live.recording_errors {
+                if !detail.is_empty() {
+                    detail.push_str("\r\n");
+                }
+                detail.push_str(error);
+            }
+        }
+        if finished && !self.live.saved_audio.is_empty() {
+            let files = self
+                .live
+                .saved_audio
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(", ");
+            banner.text.push_str(&format!(
+                " Đã lưu {files} trong Documents\\Meeting Transcriber."
+            ));
+            let detail = banner.detail.get_or_insert_with(String::new);
+            for path in &self.live.saved_audio {
+                if !detail.is_empty() {
+                    detail.push_str("\r\n");
+                }
+                detail.push_str(&path.to_string_lossy());
+            }
+        }
     }
 
     pub(super) fn live_event(&mut self, elapsed: u64, gaps: u64) {
@@ -300,7 +389,17 @@ impl Ui {
                 self.live.lost_banner = Some(banner.clone());
                 self.apply_banner(banner);
             }
-            Ok(()) => self.success("✓ Đã dừng. Phần đã chép được giữ lại; chưa xuất tệp nào."),
+            Ok(()) => self.success(if self.live.saved_audio.is_empty() {
+                "✓ Đã dừng. Phần đã chép được giữ lại; chưa xuất tệp nào."
+            } else {
+                "✓ Đã dừng. Phần đã chép được giữ lại."
+            }),
+        }
+        if !self.live.saved_audio.is_empty() || !self.live.recording_errors.is_empty() {
+            let mut banner = self.banner.clone();
+            self.recording_banner(&mut banner, true);
+            self.live.lost_banner = Some(banner.clone());
+            self.apply_banner(banner);
         }
         self.live_describe();
     }
