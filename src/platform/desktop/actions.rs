@@ -78,7 +78,14 @@ impl Ui {
                     Ok(Some(path)) => self.choose(path),
                     Ok(None) => {}
                     Err(error) => {
-                        self.fail("Không mở được hộp thoại chọn tệp.", &error.to_string())
+                        diagnostics::event(
+                            0,
+                            format_args!(
+                                "event=open_dialog_error error_code={}",
+                                diagnostics::error_code(&error)
+                            ),
+                        );
+                        self.fail("Không mở được hộp thoại chọn tệp.", &error.to_string());
                     }
                 }
             }
@@ -109,6 +116,10 @@ impl Ui {
                 let text = desktop_text(cues, false);
                 if !text.is_empty() {
                     if let Err(error) = dialogs::copy(self.window, &text) {
+                        diagnostics::event(
+                            self.job.as_ref().map_or(0, |job| job.log_id),
+                            format_args!("event=clipboard_error error_code={}", error.code().0),
+                        );
                         self.fail("Không sao chép được bản chép.", &error.to_string());
                     }
                 }
@@ -214,6 +225,16 @@ impl Ui {
 
     pub(super) fn tick(&mut self) {
         self.poll();
+        if diagnostics::take_failure() {
+            let mut banner = self.banner.clone();
+            if !banner.text.is_empty() {
+                banner.text.push('\n');
+            }
+            banner
+                .text
+                .push_str("Không lưu được nhật ký chẩn đoán. App vẫn hoạt động.");
+            self.apply_banner(banner);
+        }
         self.clock_tick();
         self.scroll_button();
     }

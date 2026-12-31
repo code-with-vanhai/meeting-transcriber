@@ -13,6 +13,7 @@ use std::{
 
 use tinyasr::Event as AsrEvent;
 
+use super::super::diagnostics;
 use super::super::recording;
 use super::{load, Event, LiveUpdates};
 use crate::{
@@ -66,16 +67,20 @@ struct MicGate<'a> {
     snapshot: Snapshot,
     pending: VecDeque<Packet>,
     pending_samples: usize,
+    log_id: u64,
+    state_changes: diagnostics::Changes<State>,
 }
 
 impl<'a> MicGate<'a> {
-    fn start(status: &'a AtomicU8, metrics: Option<Arc<ProbeMetrics>>) -> Self {
+    fn start(status: &'a AtomicU8, metrics: Option<Arc<ProbeMetrics>>, log_id: u64) -> Self {
         Self {
             monitor: Monitor::start(metrics),
             status,
             snapshot: Snapshot::default(),
             pending: VecDeque::new(),
             pending_samples: 0,
+            log_id,
+            state_changes: diagnostics::Changes::default(),
         }
     }
 
@@ -101,6 +106,34 @@ impl<'a> MicGate<'a> {
             display
         };
         self.status.store(display as u8, Relaxed);
+        if self.state_changes.update(display) {
+            let state = match display {
+                State::Unknown => "unknown",
+                State::Muted => "muted",
+                State::Live => "live",
+                State::Outside => "outside",
+                State::Ended => "ended",
+                State::NoDevice => "no_device",
+            };
+            let reason = if display != State::Unknown {
+                "-"
+            } else if changed {
+                "route_switch"
+            } else if self
+                .snapshot
+                .readings
+                .back()
+                .is_none_or(|r| now.saturating_sub(r.end) >= LIMIT)
+            {
+                "probe_timeout"
+            } else {
+                self.snapshot.reason
+            };
+            diagnostics::event(
+                self.log_id,
+                format_args!("event=mic_state state={state} reason={reason}"),
+            );
+        }
         while let Some(packet) = self.pending.front() {
             let end = packet
                 .time
@@ -178,6 +211,10 @@ fn capture_mic(
                     retry.delivered();
                     delivered = true;
                     if let Some(name) = name.take() {
+                        diagnostics::event(
+                            gate.log_id,
+                            format_args!("event=mic_device name={}", diagnostics::Field(&name)),
+                        );
                         let _ = tx.send(Event::MicDevice(Some(name)));
                     }
                     gate.pending_samples += samples.len();
@@ -212,6 +249,7 @@ fn capture_mic(
             break;
         }
         if delivered {
+            diagnostics::event(gate.log_id, format_args!("event=mic_device name=none"));
             let _ = tx.send(Event::MicDevice(None));
             // Finalize speech before moving to another stream, even if it starts with no packets.
             emit(Packet {
@@ -225,7 +263,7 @@ fn capture_mic(
         if !switched {
             if let Err(error) = result {
                 if retry.failed(started.elapsed()) {
-                    report_mic_loss(tx, &error);
+                    report_mic_loss(tx, &error, gate.log_id);
                 }
             }
         }
@@ -541,6 +579,61 @@ impl<'a> Feed<'a> {
     }
 }
 
+#[derive(Default)]
+struct SessionStats {
+    next_ms: u64,
+    delay_sum: u64,
+    delay_samples: u64,
+    delay_max: u64,
+    queue_max: [u64; 2],
+    gaps: [u64; 2],
+}
+
+impl SessionStats {
+    fn delay(&mut self, ms: u64, queue: u64) {
+        self.delay_sum += ms;
+        self.delay_samples += 1;
+        self.delay_max = self.delay_max.max(ms);
+        self.queue_max[0] = self.queue_max[0].max(queue);
+    }
+
+    fn report(
+        &mut self,
+        id: u64,
+        elapsed: u64,
+        speaker: &Feed<'_>,
+        mic: Option<&Feed<'_>>,
+        probe: Option<&ProbeMetrics>,
+        final_row: bool,
+    ) {
+        self.next_ms = elapsed + 60_000;
+        let mut probe_fields = Vec::new();
+        if let Some(probe) = probe {
+            let _ = probe.write(&mut probe_fields);
+        }
+        diagnostics::event(id, format_args!(
+            "event=live_summary final={final_row} elapsed_ms={elapsed} delay_max_ms={} delay_mean_ms={} speaker_queue_max_ms={} mic_queue_max_ms={} speaker_packets={} mic_packets={} speaker_inference_ms={} mic_inference_ms={} speaker_gaps={} mic_gaps={}{}",
+            self.delay_max, self.delay_sum.checked_div(self.delay_samples).unwrap_or(0),
+            self.queue_max[0], self.queue_max[1], speaker.packets, mic.map_or(0, |f| f.packets),
+            speaker.inference.as_millis(), mic.map_or(0, |f| f.inference.as_millis()), speaker.gaps, mic.map_or(0, |f| f.gaps),
+            std::str::from_utf8(&probe_fields).unwrap_or_default()
+        ));
+    }
+
+    fn report_gaps(&mut self, id: u64, speaker: &Feed<'_>, mic: Option<&Feed<'_>>) {
+        for (i, (channel, feed)) in [("speaker", Some(speaker)), ("mic", mic)]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(feed) = feed.filter(|feed| feed.gaps != self.gaps[i]) {
+                self.gaps[i] = feed.gaps;
+                let (at, reason) = feed.last_gap.unwrap_or((0, "tail_skipped"));
+                diagnostics::event(id, format_args!("event=discontinuity channel={channel} count={} audio_ms={at} reason={reason}", feed.gaps));
+            }
+        }
+    }
+}
+
 struct Metrics {
     file: io::BufWriter<std::fs::File>,
     last: Instant,
@@ -558,7 +651,7 @@ impl Metrics {
             file: io::BufWriter::new(file),
             last: Instant::now(),
             lag_max_ms: 0,
-            mic: recording.then(Arc::default),
+            mic: recording.then(|| Arc::new(ProbeMetrics::detailed())),
         }))
     }
 
@@ -622,8 +715,9 @@ pub(in crate::platform::desktop) fn run_live(
     tx: &SyncSender<Event>,
     updates: &LiveUpdates,
     recording: Option<Request>,
+    log_id: u64,
 ) {
-    let result = recognize(id, lang, stop, updates, recording, tx);
+    let result = recognize(id, lang, stop, updates, recording, tx, log_id);
     let (cues, result, user_stopped) =
         result.unwrap_or_else(|error| (Vec::new(), Err(error), false));
     let _ = tx.send(Event::Finished(cues, result, user_stopped));
@@ -638,10 +732,16 @@ fn recognize(
     updates: &LiveUpdates,
     recording: Option<Request>,
     tx: &SyncSender<Event>,
+    log_id: u64,
 ) -> io::Result<Outcome> {
     let models = load(lang)?;
     let recording_enabled = recording.is_some();
     let mut metrics = Metrics::open(recording_enabled)?;
+    let probe = metrics
+        .as_ref()
+        .and_then(|metrics| metrics.mic.clone())
+        .or_else(|| (recording_enabled && diagnostics::available()).then(Arc::default));
+    let mut stats = SessionStats::default();
     let origin = live_capture::now()?;
     if let Some(metrics) = &mut metrics {
         writeln!(metrics.file, "audio_origin_qpc_100ns={origin}")?;
@@ -671,7 +771,8 @@ fn recognize(
                 if stop.load(Relaxed) {
                     return Input::default();
                 }
-                let (speaker_input, mic_input) = recording::start(scope, recording, origin, tx);
+                let (speaker_input, mic_input) =
+                    recording::start(scope, recording, origin, tx, log_id);
                 let _ = speaker_started.send(mic_input);
                 speaker_input
             },
@@ -685,10 +786,7 @@ fn recognize(
             Channel::start(
                 scope,
                 ChannelSource::Mic(
-                    MicGate::start(
-                        &updates.mic_state,
-                        metrics.as_ref().and_then(|metrics| metrics.mic.clone()),
-                    ),
+                    MicGate::start(&updates.mic_state, probe.clone(), log_id),
                     tx,
                 ),
                 stop,
@@ -706,11 +804,13 @@ fn recognize(
         };
         let mut ended = false;
         let started = Instant::now();
+        stats.next_ms = 60_000;
         let run = (|| loop {
             if stop.load(Relaxed) {
                 break Ok(());
             }
             if started.elapsed() >= MAX_SESSION {
+                diagnostics::event(log_id, format_args!("event=live_limit reason=max_duration"));
                 break Err(io::Error::other("Đã đạt giới hạn 8 giờ cho một phiên."));
             }
             if speaker.handle.is_finished() {
@@ -721,10 +821,14 @@ fn recognize(
             match speaker.inbox.try_recv() {
                 Ok(packet) => {
                     received = true;
-                    if let Some(metrics) = metrics.as_mut() {
-                        metrics.lag_max_ms = metrics
-                            .lag_max_ms
-                            .max(live_capture::now()?.saturating_sub(packet.time) / 10_000);
+                    if diagnostics::available() || metrics.is_some() {
+                        if let Ok(now) = live_capture::now() {
+                            let delay = now.saturating_sub(packet.time) / 10_000;
+                            stats.delay(delay, speaker.queued_ms());
+                            if let Some(metrics) = metrics.as_mut() {
+                                metrics.lag_max_ms = metrics.lag_max_ms.max(delay);
+                            }
+                        }
                     }
                     speaker.accept(&mut speaker_feed, packet)?;
                 }
@@ -753,7 +857,7 @@ fn recognize(
                         let deadline = Instant::now() + MIC_STOP_GRACE;
                         let tail = channel.join();
                         if let Err(error) = &tail.result {
-                            report_mic_loss(tx, error);
+                            report_mic_loss(tx, error, log_id);
                         }
                         let preserve = preserve_tail(true, &[&tail.result]);
                         let (decode, skipped) = tail.finish(
@@ -776,6 +880,7 @@ fn recognize(
                     match channel.inbox.try_recv() {
                         Ok(packet) => {
                             received = true;
+                            stats.queue_max[1] = stats.queue_max[1].max(channel.queued_ms());
                             channel.accept(feed, packet)?;
                         }
                         Err(TryRecvError::Empty) => {
@@ -791,6 +896,17 @@ fn recognize(
             }
             let elapsed = started.elapsed().as_millis() as u64;
             live.publish(&mut speaker_feed, mic_feed.as_mut(), elapsed)?;
+            stats.report_gaps(log_id, &speaker_feed, mic_feed.as_ref());
+            if elapsed >= stats.next_ms {
+                stats.report(
+                    log_id,
+                    elapsed,
+                    &speaker_feed,
+                    mic_feed.as_ref(),
+                    probe.as_deref(),
+                    false,
+                );
+            }
             if let Some(metrics) = metrics.as_mut().filter(|m| m.last.elapsed() >= METRICS) {
                 metrics.write(
                     elapsed,
@@ -809,7 +925,7 @@ fn recognize(
         let speaker = speaker.join();
         let microphone = microphone.map(Channel::join);
         if let Some(Err(error)) = microphone.as_ref().map(|tail| &tail.result) {
-            report_mic_loss(tx, error);
+            report_mic_loss(tx, error, log_id);
         }
         let preserve = run.is_ok() && preserve_tail(user_stopped, &[&speaker.result]);
         let deadline = stopped_at + if preserve { STOP_GRACE } else { Duration::ZERO };
@@ -843,6 +959,15 @@ fn recognize(
             Ok(())
         };
         cues.extend(take_ready(&mut speaker_feed, mic_feed.as_mut()));
+        stats.report_gaps(log_id, &speaker_feed, mic_feed.as_ref());
+        stats.report(
+            log_id,
+            started.elapsed().as_millis() as u64,
+            &speaker_feed,
+            mic_feed.as_ref(),
+            probe.as_deref(),
+            true,
+        );
         let metrics_result = metrics.as_mut().map_or(Ok(()), Metrics::mic_tail);
         let result = capture_result(
             [
@@ -860,7 +985,15 @@ fn recognize(
     Ok((cues, result.0, result.1))
 }
 
-fn report_mic_loss(tx: &SyncSender<Event>, error: &io::Error) {
+fn report_mic_loss(tx: &SyncSender<Event>, error: &io::Error, log_id: u64) {
+    diagnostics::event(
+        log_id,
+        format_args!(
+            "event=mic_unavailable error_code={} kind={:?}",
+            diagnostics::error_code(error),
+            error.kind()
+        ),
+    );
     let _ = tx.send(Event::Recording(recording::Update::MicUnavailable(
         error.to_string(),
     )));

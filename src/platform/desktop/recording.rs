@@ -37,29 +37,68 @@ pub(super) fn start<'scope>(
     request: Option<Request>,
     origin: u64,
     tx: &'scope SyncSender<Event>,
+    log_id: u64,
 ) -> (Input, Input) {
     arm(request, |request, inbox, mic_inbox| {
         thread::Builder::new()
             .name("recording".into())
-            .spawn_scoped(scope, move || run(request, origin, inbox, mic_inbox, tx))
+            .spawn_scoped(scope, move || {
+                run(request, origin, inbox, mic_inbox, tx, log_id)
+            })
             .map(drop)
     })
     .unwrap_or_else(|error| {
+        super::diagnostics::event(
+            log_id,
+            format_args!(
+                "event=recording_result status=unavailable error_code={}",
+                super::diagnostics::error_code(&error)
+            ),
+        );
         let _ = tx.send(Event::Recording(Update::Unavailable(error.to_string())));
         (Input::default(), Input::default())
     })
 }
 
-fn run(request: Request, origin: u64, speaker: Inbox, mic: Inbox, tx: &SyncSender<Event>) {
+fn run(
+    request: Request,
+    origin: u64,
+    speaker: Inbox,
+    mic: Inbox,
+    tx: &SyncSender<Event>,
+    log_id: u64,
+) {
     let report = |update| {
+        match &update {
+            Update::Started(_) => {
+                super::diagnostics::event(log_id, format_args!("event=recording_started"))
+            }
+            Update::Gap => super::diagnostics::event(
+                log_id,
+                format_args!("event=recording_gap reason=queue_overflow"),
+            ),
+            _ => {}
+        }
         let _ = tx.send(Event::Recording(update));
     };
-    if let Err(error) = write_session(request, Mixer::new(origin, speaker, mic), &report) {
+    if let Err(error) = write_session(request, Mixer::new(origin, speaker, mic), &report, log_id) {
+        super::diagnostics::event(
+            log_id,
+            format_args!(
+                "event=recording_result status=unavailable error_code={}",
+                super::diagnostics::error_code(&error)
+            ),
+        );
         report(Update::Unavailable(error.to_string()));
     }
 }
 
-fn write_session(request: Request, mut mixer: Mixer, report: &impl Fn(Update)) -> io::Result<()> {
+fn write_session(
+    request: Request,
+    mut mixer: Mixer,
+    report: &impl Fn(Update),
+    log_id: u64,
+) -> io::Result<()> {
     let _com = live_capture::Apartment::enter()?;
     // SAFETY: this is the dedicated writer thread, outside a loader callback.
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(mf)?;
@@ -102,6 +141,20 @@ fn write_session(request: Request, mut mixer: Mixer, report: &impl Fn(Update)) -
     let has_audio = mp4.has_audio();
     drop(mp4);
     let error = encode.and(finalize).err();
+    super::diagnostics::event(
+        log_id,
+        format_args!(
+            "event=recording_result status={} error_code={}",
+            if !has_audio {
+                "empty"
+            } else if error.is_some() {
+                "partial"
+            } else {
+                "saved"
+            },
+            error.as_ref().map_or(0, super::diagnostics::error_code)
+        ),
+    );
     if !has_audio {
         let _ = fs::remove_file(&path);
     }
@@ -123,7 +176,7 @@ impl Drop for Runtime {
 }
 
 fn mf(error: windows::core::Error) -> io::Error {
-    io::Error::other(format!("Bộ mã hóa AAC của Windows: {error}"))
+    io::Error::other(error)
 }
 
 struct Encoder {

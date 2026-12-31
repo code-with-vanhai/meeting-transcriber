@@ -104,6 +104,10 @@ flowchart LR
 - **Khi app bị tắt đột ngột:** phần đã ghi vẫn còn, có thể mất vài giây cuối. Trình phát có thể không hiện tổng thời lượng.
 - **Bản chép không tự lưu.** Hãy xuất TXT hoặc SRT trước khi đóng. Bỏ bản chép không xóa tệp ghi âm.
 
+### Nhật ký chẩn đoán
+
+App desktop ghi nhật ký cục bộ vào `logs/YYYY-MM-DD.log` cạnh tệp EXE, chia theo ngày giờ địa phương. Nhật ký có trạng thái tác vụ, tên thiết bị, số liệu thời gian và lỗi, nhưng không chứa âm thanh, lời chép, tên cuộc họp hay người tham gia, hoặc đường dẫn tệp đầu vào/đầu ra. App không tải nhật ký lên mạng. Khi mở app, nhật ký có ngày cũ hơn 30 ngày sẽ được dọn. Bạn có thể xóa nhật ký mà không ảnh hưởng bản ghi hay bản chép.
+
 ## Phím tắt
 
 | Phím | Tác dụng |

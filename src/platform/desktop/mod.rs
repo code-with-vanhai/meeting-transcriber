@@ -3,6 +3,7 @@ mod buffer;
 mod chat_view;
 mod chrome;
 mod controls;
+mod diagnostics;
 mod dialogs;
 mod layout;
 mod live;
@@ -105,6 +106,7 @@ enum Mode {
 }
 
 struct Job {
+    log_id: u64,
     inbox: mpsc::Receiver<Event>,
     stop: Arc<AtomicBool>,
     mode: Mode,
@@ -162,6 +164,7 @@ pub(super) struct Ui {
 }
 
 pub(super) fn run() -> io::Result<()> {
+    diagnostics::start();
     start().map_err(io::Error::other)
 }
 

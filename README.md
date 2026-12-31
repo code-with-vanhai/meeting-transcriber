@@ -104,6 +104,10 @@ flowchart LR
 - **If the app is closed abruptly:** what was recorded is kept, though the last few seconds may be lost. Players may not show the total length.
 - **Transcripts are not saved automatically.** Export TXT or SRT before closing. Discarding a transcript does not delete the recording.
 
+### Diagnostic logs
+
+The desktop app appends local diagnostics to `logs/YYYY-MM-DD.log` beside the executable, by local calendar day. Logs include job status, device names, timing and errors, but never audio, transcript text, meeting or participant names, or input/output paths. Nothing is uploaded. On startup, the app removes dated logs older than 30 days. You can safely delete these logs; transcription and recordings are unaffected.
+
 ## Keyboard shortcuts
 
 | Keys | Action |

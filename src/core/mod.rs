@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 #[cfg(any(test, all(windows, feature = "desktop")))]
+pub(crate) mod diagnostics;
+
+#[cfg(any(test, all(windows, feature = "desktop")))]
 pub(crate) mod desktop_command;
 
 #[cfg(any(test, all(windows, feature = "desktop")))]

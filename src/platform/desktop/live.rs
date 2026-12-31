@@ -24,6 +24,7 @@ pub(super) struct Live {
     pub(super) run_hint: String,
     recording_gap: bool,
     pub(super) model_missing: bool,
+    warning_changes: diagnostics::Changes<&'static str>,
 }
 
 pub(super) struct Endpoint {
@@ -123,7 +124,9 @@ impl Ui {
             .as_ref()
             .is_some_and(|job| job.stop.load(Ordering::Relaxed));
         let mic = running && !stopping && self.record_on && !self.mic_unavailable();
+        let mut warning = "none";
         let mut banner = if !self.has_devices() {
+            warning = "no_speaker";
             Banner {
                 kind: Kind::Warning,
                 text: "! Không có thiết bị phát âm thanh khả dụng. Kết nối thiết bị rồi làm mới."
@@ -132,6 +135,7 @@ impl Ui {
                 actions: [Some((Aux::Refresh, "Làm mới")), None],
             }
         } else if self.live_selected().is_none() {
+            warning = "speaker_unavailable";
             Banner {
                 kind: Kind::Warning,
                 text: "! Thiết bị đã chọn không còn khả dụng. Chọn thiết bị khác để bắt đầu."
@@ -142,6 +146,7 @@ impl Ui {
         } else if (mic || !running && self.live.lost_banner.is_none() && self.record_on)
             && !(self.live_headphones() || self.live.headphones_dismissed)
         {
+            warning = "echo_risk";
             Banner {
                 kind: Kind::Warning,
                 text: "! Loa ngoài có thể lọt vào micro, gây tiếng vọng và lời chép lặp. Nên dùng tai nghe.".into(),
@@ -159,6 +164,12 @@ impl Ui {
                 "Phiên đã kết thúc. Xuất bản chép hoặc bắt đầu phiên mới (Ctrl+Enter)."
             })
         };
+        if self.live.warning_changes.update(warning) && warning != "none" {
+            diagnostics::event(
+                self.job.as_ref().map_or(0, |job| job.log_id),
+                format_args!("event=notice reason={warning}"),
+            );
+        }
         if running && self.live.gaps != 0 {
             banner_message(
                 &mut banner,
@@ -197,8 +208,17 @@ impl Ui {
             folder: documents.map(|dir| dir.join("Meeting Transcriber")),
             stem,
         });
-        if !self.begin(mode, move |stop, tx| {
-            worker::run_live(&id, lang, stop, tx, &updates, recording)
+        let speaker_name = endpoint.name.clone();
+        if !self.begin(mode, move |stop, tx, log_id| {
+            diagnostics::event(
+                log_id,
+                format_args!(
+                    "event=job_start mode=live language={} recording={record} speaker={}",
+                    worker::language_key(lang),
+                    diagnostics::Field(&speaker_name)
+                ),
+            );
+            worker::run_live(&id, lang, stop, tx, &updates, recording, log_id)
         }) {
             return;
         }
@@ -567,7 +587,16 @@ impl Ui {
         } else {
             match subtitles::open(self.window, self.subtitle_lines(), self.partial_text()) {
                 Ok(window) => self.sub = window,
-                Err(error) => self.fail("Không mở được phụ đề.", &error.to_string()),
+                Err(error) => {
+                    diagnostics::event(
+                        self.job.as_ref().map_or(0, |job| job.log_id),
+                        format_args!(
+                            "event=subtitle_open_error error_code={}",
+                            diagnostics::error_code(&error)
+                        ),
+                    );
+                    self.fail("Không mở được phụ đề.", &error.to_string());
+                }
             }
         }
         self.controls();

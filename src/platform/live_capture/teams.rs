@@ -66,15 +66,23 @@ pub(in crate::platform) struct ProbeMetrics {
     uia_error: AtomicU64,
     over_limit: AtomicU64,
     trace: Mutex<VecDeque<(Reading, &'static str)>>,
+    detail: bool,
     trace_dropped: AtomicU64,
     audio_samples: [AtomicU64; Admission::NAMES.len()],
 }
 
 impl ProbeMetrics {
+    pub(in crate::platform) fn detailed() -> Self {
+        Self {
+            detail: true,
+            ..Self::default()
+        }
+    }
+
     fn read(&self, reading: Reading, reason: &'static str) {
         let ticks = reading.end.saturating_sub(reading.start);
         let state = reading.state;
-        if let Ok(mut trace) = self.trace.lock() {
+        if let Some(mut trace) = self.detail.then(|| self.trace.lock().ok()).flatten() {
             if trace.len() < 4096 {
                 trace.push_back((reading, reason));
             } else {
@@ -154,6 +162,7 @@ impl ProbeMetrics {
 
 #[derive(Default)]
 pub(in crate::platform) struct Snapshot {
+    pub reason: &'static str,
     pub route: Option<Arc<str>>,
     pub generation: u64,
     pub readings: VecDeque<Reading>,
@@ -193,6 +202,7 @@ impl Monitor {
             {
                 into.route.clone_from(&snapshot.route);
                 into.generation = snapshot.generation;
+                into.reason = snapshot.reason;
                 into.readings.clear();
                 into.readings.extend(snapshot.readings.iter().copied());
             }
@@ -336,6 +346,7 @@ fn poll(shared: &Shared) {
             if snapshot.readings.len() == HISTORY {
                 snapshot.readings.pop_front();
             }
+            snapshot.reason = if state == State::Unknown { reason } else { "-" };
             snapshot.readings.push_back(Reading { start, end, state });
         }
         thread::sleep(PERIOD.saturating_sub(tick.elapsed()));

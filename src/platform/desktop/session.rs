@@ -10,6 +10,10 @@ impl Ui {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("mp4"))
         {
+            diagnostics::event(
+                0,
+                format_args!("event=file_rejected reason=unsupported_format error_code=0"),
+            );
             self.fail("Chọn một tệp WAV hoặc MP4.", &path.to_string_lossy());
             return;
         }
@@ -35,7 +39,7 @@ impl Ui {
     pub(super) fn begin(
         &mut self,
         mode: Mode,
-        body: impl FnOnce(&AtomicBool, &mpsc::SyncSender<Event>) + Send + 'static,
+        body: impl FnOnce(&AtomicBool, &mpsc::SyncSender<Event>, u64) + Send + 'static,
     ) -> bool {
         if !self.confirm_discard() {
             return false;
@@ -43,10 +47,18 @@ impl Ui {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, inbox) = mpsc::sync_channel(16);
         let worker_stop = Arc::clone(&stop);
+        let log_id = diagnostics::session();
         let spawned = thread::Builder::new()
             .name("transcription".into())
-            .spawn(move || body(&worker_stop, &tx));
+            .spawn(move || body(&worker_stop, &tx, log_id));
         if let Err(error) = spawned {
+            diagnostics::event(
+                log_id,
+                format_args!(
+                    "event=worker_start_error error_code={}",
+                    diagnostics::error_code(&error)
+                ),
+            );
             self.fail("Không bắt đầu được tác vụ.", &error.to_string());
             return false;
         }
@@ -58,7 +70,12 @@ impl Ui {
         self.show_subtitles("");
         self.unsaved = false;
         self.expanded = false;
-        self.job = Some(Job { inbox, stop, mode });
+        self.job = Some(Job {
+            inbox,
+            stop,
+            mode,
+            log_id,
+        });
         self.controls();
         self.layout(false);
         // SAFETY: stop is now enabled and belongs to this UI thread.
@@ -74,8 +91,8 @@ impl Ui {
         };
         let lang = self.language();
         let source = input.clone();
-        if !self.begin(Mode::File { duration: None }, move |stop, tx| {
-            worker::run(&input, lang, stop, tx)
+        if !self.begin(Mode::File { duration: None }, move |stop, tx, log_id| {
+            worker::run(&input, lang, stop, tx, log_id)
         }) {
             return;
         }
@@ -228,6 +245,22 @@ impl Ui {
     }
 
     fn finish(&mut self, result: io::Result<()>, stopped: bool) {
+        if let Some(job) = &self.job {
+            let reason = if result.is_err() {
+                "error"
+            } else if self.closing {
+                "window_close"
+            } else if stopped {
+                "user_stop"
+            } else {
+                "completed"
+            };
+            let error = result.as_ref().err().map_or(0, diagnostics::error_code);
+            diagnostics::event(
+                job.log_id,
+                format_args!("event=job_stop reason={reason} error_code={error}"),
+            );
+        }
         let live = matches!(self.job.as_ref().map(|j| &j.mode), Some(Mode::Live { .. }));
         self.job = None;
         if live {
@@ -322,6 +355,23 @@ impl Ui {
     }
 
     pub(super) fn apply_banner(&mut self, banner: Banner) {
+        if self.banner.text != banner.text || self.banner.kind != banner.kind {
+            let level = match banner.kind {
+                Kind::Warning => Some("warning"),
+                Kind::Error => Some("error"),
+                Kind::Success => Some("success"),
+                _ => None,
+            };
+            if let Some(level) = level {
+                diagnostics::event(
+                    self.job.as_ref().map_or(0, |job| job.log_id),
+                    format_args!(
+                        "event=banner level={level} detail={}",
+                        banner.detail.is_some()
+                    ),
+                );
+            }
+        }
         let visible = self.banner_visible();
         let relayout = self.banner.text != banner.text
             || self.banner.kind != banner.kind
@@ -391,6 +441,13 @@ impl Ui {
             Ok(Some(path)) => path,
             Ok(None) => return false,
             Err(error) => {
+                diagnostics::event(
+                    0,
+                    format_args!(
+                        "event=save_dialog_error error_code={}",
+                        diagnostics::error_code(&error)
+                    ),
+                );
                 self.fail("Không mở được hộp thoại lưu.", &error.to_string());
                 return false;
             }
@@ -407,10 +464,24 @@ impl Ui {
             Ok(()) => {
                 self.unsaved = false;
                 self.live.lost_banner = None;
+                diagnostics::event(
+                    0,
+                    format_args!(
+                        "event=export_result status=ok format={}",
+                        if subtitles { "srt" } else { "txt" }
+                    ),
+                );
                 self.success(&format!("✓ Đã xuất {}", path.display()));
                 true
             }
             Err(error) => {
+                diagnostics::event(
+                    0,
+                    format_args!(
+                        "event=export_result status=error error_code={}",
+                        diagnostics::error_code(&error)
+                    ),
+                );
                 self.live.export_srt = subtitles;
                 let banner = Banner {
                     kind: Kind::Error,
