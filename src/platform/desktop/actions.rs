@@ -168,6 +168,13 @@ impl Ui {
             return;
         }
         self.tab = tab;
+        set(
+            self.start,
+            match tab {
+                Tab::File => "Chép lời",
+                Tab::Live => "Bắt đầu",
+            },
+        );
         // SAFETY: both windows are owned by this UI thread; DestroyWindow
         // saves the subtitle settings through its WM_DESTROY handler.
         unsafe {
