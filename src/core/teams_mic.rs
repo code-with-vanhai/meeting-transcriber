@@ -130,12 +130,6 @@ impl Call {
 // maximum span of a usable bracket, both on the WASAPI 100 ns clock.
 pub(crate) const LIMIT: u64 = 4_500_000;
 
-pub(crate) enum EndpointObservation {
-    Incomplete,
-    Default(String),
-    Teams(Vec<String>),
-}
-
 #[derive(Default)]
 pub(crate) struct Endpoints {
     // Older endpoints precede endpoints first seen active on a later poll.
@@ -153,14 +147,28 @@ impl Endpoints {
         self.generation
     }
 
-    pub fn observe(&mut self, observation: EndpointObservation, state: State) -> State {
-        let route = match observation {
-            EndpointObservation::Incomplete => return State::Unknown,
-            EndpointObservation::Default(id) => {
+    pub fn observe(
+        &mut self,
+        state: State,
+        teams: Option<Vec<String>>,
+        default: Option<String>,
+    ) -> State {
+        let route = match state {
+            State::Outside => {
+                let Some(id) = default else {
+                    return State::Unknown;
+                };
                 self.active.clear();
                 Some(Cow::Owned(id))
             }
-            EndpointObservation::Teams(observed) => {
+            State::Ended => {
+                self.active.clear();
+                None
+            }
+            _ => {
+                let Some(observed) = teams.filter(|ids| !ids.is_empty()) else {
+                    return State::Unknown;
+                };
                 Self::choose(&mut self.active, observed, self.route.as_deref()).map(Cow::Borrowed)
             }
         };
@@ -168,11 +176,7 @@ impl Endpoints {
             self.route = route.as_deref().map(Arc::from);
             self.generation += 1;
         }
-        if self.route.is_none() && matches!(state, State::Live | State::Outside) {
-            State::Unknown
-        } else {
-            state
-        }
+        state
     }
 
     fn choose<'a>(
@@ -359,34 +363,150 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_observations_preserve_route_and_generation_but_never_admit_audio() {
-        use EndpointObservation::{Default, Incomplete, Teams};
-        use State::{Ended, Live, Outside, Unknown};
-
-        let mut endpoint = Endpoints::default();
-        for (observation, state, route, generation, expected) in [
-            (Incomplete, Live, None, 0, Unknown),
-            (Default("jack".into()), Outside, Some("jack"), 1, Outside),
-            (Incomplete, Outside, Some("jack"), 1, Unknown),
+    fn endpoint_decision_matrix() {
+        use State::{Ended, Live, Muted, Outside, Unknown};
+        // Each result is (route, published state), in observation order:
+        // complete same, complete different, complete empty, incomplete.
+        let keep = [(Some("jack"), Unknown); 4];
+        let closed = [(None, Ended); 4];
+        let inputs = [
+            Some(vec!["jack".to_owned()]),
+            Some(vec!["array".to_owned()]),
+            Some(vec![]),
+            None,
+        ];
+        for (state, default, with_current, without_current) in [
             (
-                Teams(vec!["jack".into(), "array".into()]),
-                Live,
-                Some("jack"),
-                1,
-                Live,
+                Outside,
+                Some("default"),
+                [(Some("default"), Outside); 4],
+                [(Some("default"), Outside); 4],
             ),
-            (Incomplete, Live, Some("jack"), 1, Unknown),
+            (Outside, None, keep, [(None, Unknown); 4]),
+            (Ended, None, closed, closed),
             (
-                Teams(vec!["jack".into(), "array".into()]),
                 Live,
-                Some("jack"),
-                1,
-                Live,
+                None,
+                [
+                    (Some("jack"), Live),
+                    (Some("array"), Live),
+                    (Some("jack"), Unknown),
+                    (Some("jack"), Unknown),
+                ],
+                [
+                    (Some("jack"), Live),
+                    (Some("array"), Live),
+                    (None, Unknown),
+                    (None, Unknown),
+                ],
             ),
-            (Teams(vec!["array".into()]), Live, Some("array"), 2, Live),
-            (Teams(vec![]), Ended, None, 3, Ended),
+            (
+                Muted,
+                None,
+                [
+                    (Some("jack"), Muted),
+                    (Some("array"), Muted),
+                    (Some("jack"), Unknown),
+                    (Some("jack"), Unknown),
+                ],
+                [
+                    (Some("jack"), Muted),
+                    (Some("array"), Muted),
+                    (None, Unknown),
+                    (None, Unknown),
+                ],
+            ),
+            (
+                Unknown,
+                None,
+                [
+                    (Some("jack"), Unknown),
+                    (Some("array"), Unknown),
+                    (Some("jack"), Unknown),
+                    (Some("jack"), Unknown),
+                ],
+                [
+                    (Some("jack"), Unknown),
+                    (Some("array"), Unknown),
+                    (None, Unknown),
+                    (None, Unknown),
+                ],
+            ),
         ] {
-            assert_eq!(endpoint.observe(observation, state), expected);
+            for (initial, expected) in [(Some("jack"), with_current), (None, without_current)] {
+                for (teams, (route, published)) in inputs.iter().zip(expected) {
+                    let mut endpoint = Endpoints::default();
+                    if let Some(id) = initial {
+                        endpoint.observe(Outside, None, Some(id.into()));
+                    }
+                    let generation = endpoint.generation();
+                    assert_eq!(
+                        endpoint.observe(state, teams.clone(), default.map(str::to_owned)),
+                        published
+                    );
+                    assert_eq!(endpoint.route().map(AsRef::as_ref), route);
+                    assert_eq!(
+                        endpoint.generation(),
+                        generation + u64::from(route != initial)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_poll_with_an_error_does_not_reopen_mic_and_a_proven_leave_does_close_it() {
+        use State::{Ended, Live, Outside, Unknown};
+        let mut endpoint = Endpoints::default();
+        for (state, teams, default, route, generation, expected) in [
+            (
+                Outside,
+                Some(vec![]),
+                Some("jack"),
+                Some("jack"),
+                1,
+                Outside,
+            ),
+            (Unknown, Some(vec![]), None, Some("jack"), 1, Unknown),
+            (
+                Outside,
+                Some(vec![]),
+                Some("jack"),
+                Some("jack"),
+                1,
+                Outside,
+            ),
+            (
+                Live,
+                Some(vec!["jack".into(), "usb".into()]),
+                None,
+                Some("jack"),
+                1,
+                Live,
+            ),
+            (
+                Live,
+                Some(vec!["jack".into(), "usb".into(), "array".into()]),
+                None,
+                Some("jack"),
+                1,
+                Live,
+            ),
+            (Live, None, None, Some("jack"), 1, Unknown),
+            (
+                Live,
+                Some(vec!["array".into(), "usb".into()]),
+                None,
+                Some("array"),
+                2,
+                Live,
+            ),
+            (Ended, Some(vec![]), None, None, 3, Ended),
+        ] {
+            assert_eq!(
+                endpoint.observe(state, teams, default.map(str::to_owned)),
+                expected
+            );
             assert_eq!(endpoint.route().map(AsRef::as_ref), route);
             assert_eq!(endpoint.generation(), generation);
         }

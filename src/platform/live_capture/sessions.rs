@@ -116,12 +116,18 @@ fn visit_sessions(
     Ok(())
 }
 
+pub(super) struct CaptureScan {
+    pub ids: Vec<String>,
+    pub complete: bool,
+    pub active: bool,
+}
+
 /// Active Teams-owned capture on any active endpoint. A positive survives
-/// errors on other endpoints; an error can never prove a negative.
+/// errors on other endpoints or reading an endpoint ID.
 pub(super) fn teams_capturing(
     enumerator: &IMMDeviceEnumerator,
     pids: &HashSet<u32>,
-) -> Option<(Vec<String>, bool)> {
+) -> Option<CaptureScan> {
     let own_pid = std::process::id();
     // SAFETY: Enumerator, endpoints and session controls are local to this COM thread.
     unsafe {
@@ -131,6 +137,7 @@ pub(super) fn teams_capturing(
         let count = endpoints.GetCount().ok()?;
         let mut failed = false;
         let mut ids = Vec::new();
+        let mut active = false;
         for index in 0..count {
             let result = endpoints.Item(index).and_then(|endpoint| {
                 let mut found = false;
@@ -148,6 +155,7 @@ pub(super) fn teams_capturing(
                     }
                 });
                 if found {
+                    active = true;
                     match super::device_id(&endpoint) {
                         Ok(id) => ids.push(id),
                         Err(_) => failed = true,
@@ -157,7 +165,11 @@ pub(super) fn teams_capturing(
             });
             failed |= result.is_err();
         }
-        Some((ids, !failed))
+        Some(CaptureScan {
+            ids,
+            complete: !failed,
+            active,
+        })
     }
 }
 
